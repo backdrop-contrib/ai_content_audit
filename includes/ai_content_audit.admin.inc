@@ -201,7 +201,7 @@ function ai_content_audit_proposed_revision_links($nid, $before_state, $acid = 0
   }
 
   // Audit-local text diff comes first so it's the obvious default. The other
-  // three links leave the audit UI for the node's own revision pages.
+  // links leave the audit UI for the node's own revision pages.
   if ($acid) {
     $links[] = l(t('[text diff]'), 'admin/config/ai/content-audit/proposed-edit/' . $acid . '/diff', ['attributes' => ['target' => '_blank']]);
   }
@@ -212,10 +212,33 @@ function ai_content_audit_proposed_revision_links($nid, $before_state, $acid = 0
   if (module_exists('draft_workflow')) {
     $links[] = l(t('[review draft (node)]'), 'node/' . $nid . '/revisions/' . $proposed_vid . '/edit_revision', ['attributes' => ['target' => '_blank']]);
     $links[] = l(t('[revisions tab (node)]'), 'node/' . $nid . '/revisions', ['attributes' => ['target' => '_blank']]);
-    $links[] = l(t('[make current (node)]'), 'node/' . $nid . '/revisions/' . $proposed_vid . '/activate', ['attributes' => ['target' => '_blank']]);
   }
 
   return $links;
+}
+
+/**
+ * Link to the editor responsible for a manually queued page.
+ */
+function ai_content_audit_manual_edit_link($nid, $label) {
+  $node = node_load((int) $nid);
+  if (!$node) {
+    return '';
+  }
+  $path = 'node/' . $node->nid;
+  if (module_exists('draft_workflow') && _draft_workflow_type_enabled($node->type)) {
+    if (!draft_workflow_revision_edit_access($node)) {
+      return '';
+    }
+    $path .= '/revisions/' . $node->vid . '/new_revision';
+  }
+  elseif (node_access('update', $node)) {
+    $path .= '/edit';
+  }
+  else {
+    return '';
+  }
+  return l($label, $path, ['attributes' => ['target' => '_blank']]);
 }
 
 /**
@@ -496,12 +519,17 @@ function ai_content_audit_rot_detail_form($form, &$form_state, $sid) {
       . '</dl>',
   ];
   $form['#rot_score'] = $score;
+  module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.tools');
+  $draft_reason = $node ? ai_content_audit_draft_unavailable_reason($node) : t('The page is no longer available.');
+  if ($draft_reason) {
+    $form['draft_unavailable'] = ['#markup' => '<p>' . check_plain($draft_reason) . '</p>'];
+  }
   $form['actions'] = ['#type' => 'actions'];
   $form['actions']['suggest_ai_edit'] = [
     '#type' => 'submit',
     '#value' => t('Suggest AI edit'),
     '#op' => 'suggest_ai_edit',
-    '#access' => !in_array($score['rot_type'], ['redundant', 'redundant_outdated'], TRUE),
+    '#access' => !$draft_reason && !in_array($score['rot_type'], ['redundant', 'redundant_outdated'], TRUE),
   ];
   $form['actions']['mark_editing'] = [
     '#type' => 'submit',
@@ -570,18 +598,27 @@ function ai_content_audit_rot_detail_form_submit($form, &$form_state) {
 
   $state = 'pending';
   if ($op === 'mark_editing') {
-    ai_content_audit_queue_rot_candidate($score);
+    if (!ai_content_audit_queue_rot_candidate($score)) {
+      backdrop_set_message(t('Review the existing draft or approved action in the Action Queue first.'), 'warning');
+      return;
+    }
     $state = 'actioned';
     backdrop_set_message(t('Page marked for editing and added to the Action Queue.'));
   }
   elseif ($op === 'retire') {
-    ai_content_audit_queue_rot_candidate($score, 'retire');
+    if (!ai_content_audit_queue_rot_candidate($score, 'retire')) {
+      backdrop_set_message(t('Review the existing draft or approved action in the Action Queue first.'), 'warning');
+      return;
+    }
     $state = 'actioned';
     backdrop_set_message(t('Retire action queued for approval in the Action Queue.'));
   }
   elseif ($op === 'queue_prune' || $op === 'queue_merge') {
     $task_type = $op === 'queue_prune' ? 'prune' : 'merge';
-    ai_content_audit_queue_rot_candidate($score, $task_type);
+    if (!ai_content_audit_queue_rot_candidate($score, $task_type)) {
+      backdrop_set_message(t('Review the existing draft or approved action in the Action Queue first.'), 'warning');
+      return;
+    }
     $state = 'actioned';
     backdrop_set_message(t('@action action queued for approval in the Action Queue.', ['@action' => ucfirst($task_type)]));
   }
@@ -1101,7 +1138,9 @@ function ai_content_audit_cluster_detail_form_submit($form, &$form_state) {
     $links = [];
     $rows = db_query('SELECT acid, nid, title FROM {ai_content_audit_candidate} WHERE acid IN (:acids)', [':acids' => $selected])->fetchAllAssoc('acid', PDO::FETCH_ASSOC);
     foreach ($rows as $row) {
-      $links[] = l(check_plain($row['title']), 'node/' . $row['nid'] . '/edit', ['attributes' => ['target' => '_blank']]);
+      if ($link = ai_content_audit_manual_edit_link($row['nid'], $row['title'])) {
+        $links[] = $link;
+      }
     }
     backdrop_set_message(t('Marked @count candidate(s) for editing: !links', ['@count' => count($selected), '!links' => implode(', ', $links)]));
   }
@@ -1140,7 +1179,7 @@ function ai_content_audit_queue_form($form, &$form_state) {
   foreach ($candidates as $c) {
     $node_link = l(check_plain($c['title']), 'node/' . $c['nid'], ['attributes' => ['target' => '_blank']]);
     if ($c['status'] === 'edit_queued') {
-      $node_link .= ' ' . l(t('[edit]'), 'node/' . $c['nid'] . '/edit', ['attributes' => ['target' => '_blank']]);
+      $node_link .= ' ' . ai_content_audit_manual_edit_link($c['nid'], t('[manual edit]'));
     }
     if ($c['task_type'] === 'edit_proposed' && !empty($c['before_state'])) {
       $review_links = ai_content_audit_proposed_revision_links((int) $c['nid'], $c['before_state'], (int) $c['acid']);
@@ -1156,13 +1195,14 @@ function ai_content_audit_queue_form($form, &$form_state) {
       check_plain($c['task_type']),
       $node_link,
       check_plain($c['topic_label'] ?: t('Individual ROT assessment')),
+      nl2br(check_plain(implode("\n", array_filter([$c['proposed_action_detail'], $c['error_message']])))),
       format_date($c['updated'], 'short'),
     ];
   }
 
   $form['queue'] = [
     '#type' => 'tableselect',
-    '#header' => [t('Status'), t('Task'), t('Node'), t('Cluster topic'), t('Updated')],
+    '#header' => [t('Status'), t('Task'), t('Node'), t('Cluster topic'), t('Proposal or result'), t('Updated')],
     '#options' => $options,
     '#empty' => t('No candidates in queue yet.'),
   ];
@@ -1225,12 +1265,12 @@ function ai_content_audit_queue_form_submit($form, &$form_state) {
     backdrop_set_message(t('Select at least one pending action to approve.'), 'warning');
   }
   elseif ($op === 'apply') {
-    $applied = ai_content_audit_apply_approved(count($selected) ?: 10);
+    $applied = ai_content_audit_apply_approved(count($selected) ?: 10, $selected);
     backdrop_set_message(t('Applied @count action(s).', ['@count' => $applied]));
   }
   elseif ($op === 'reject' && $selected) {
-    ai_content_audit_update_candidate_status($selected, 'rejected');
-    backdrop_set_message(t('Rejected @count item(s).', ['@count' => count($selected)]));
+    $rejected = ai_content_audit_update_candidate_status($selected, 'rejected');
+    backdrop_set_message(t('Rejected @count item(s). Check their queue status for details.', ['@count' => $rejected]));
   }
 
   $form_state['redirect'] = 'admin/config/ai/content-audit/queue';
@@ -1355,6 +1395,11 @@ function ai_content_audit_settings_form($form, &$form_state) {
     '#default_value' => (string) $config->get('summary_model'),
   ];
 
+  if (!module_exists('draft_workflow')) {
+    $form['llm']['draft_workflow_notice'] = [
+      '#markup' => '<p>' . t('Enable Draft Workflow to create AI draft revisions. Audit scans and reports still work without it.') . '</p>',
+    ];
+  }
   $form['llm']['auto_draft_edits_enabled'] = [
     '#type' => 'checkbox',
     '#title' => t('Automatically draft canonical-page edits after scan'),

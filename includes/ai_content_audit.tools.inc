@@ -6,8 +6,8 @@
  *
  * Exposes a set of structured tools an AI agent (via the AI Agents module)
  * can call to inspect audit state and stage actions for admin approval. All
- * write tools are gated — the agent stages an action; nothing mutates a node
- * until an admin approves it from the queue UI.
+ * write tools either require approval or stage an action for the Action Queue.
+ * Proposing an edit creates an inactive revision and leaves live content in place.
  *
  * Tools (registered via hook_ai_tools in the module file):
  *   - audit_list_clusters     — list clusters from the latest run.
@@ -17,10 +17,8 @@
  *   - audit_propose_action    — propose prune/merge/retire/flag for one candidate.
  *   - audit_get_node_content  — read current node fields + lifecycle analysis,
  *                                surface the primary editable target context.
- *   - audit_propose_edit      — save proposed text as a draft revision; for
- *                                paragraph-backed bodies, writes a new
- *                                paragraph revision and stashes the pointers
- *                                in before_state for later unwind on reject.
+ *   - audit_list_findings    — list per-page ROT findings.
+ *   - audit_propose_edit     — save an inactive revision for editorial review.
  *
  * Field-level helpers (set_text_field_value, set_paragraph_target_value,
  * pick_primary_edit_target, normalize_text_for_compare, etc.) live in
@@ -203,7 +201,37 @@ function ai_content_audit_ai_tools_definitions() {
       'module' => 'ai_content_audit',
       'category' => 'content_audit',
       'operation' => 'read',
-      'permission' => 'administer ai content audit',
+      'requirements' => 'ai_content_audit_can_propose_drafts',
+    ],
+
+    'audit_list_findings' => [
+      'definition' => [
+        'type' => 'function',
+        'function' => [
+          'name' => 'audit_list_findings',
+          'description' => 'List the highest priority pending page findings from the latest completed scan, including pages outside duplicate clusters. Read an individual page with audit_get_node_content before suggesting an edit.',
+          'parameters' => [
+            'type' => 'object',
+            'properties' => [
+              'recommended_action' => [
+                'type' => 'string',
+                'description' => 'Filter to one recommendation, such as refresh. Omit to return all recommendation types.',
+                'enum' => ['refresh', 'review', 'retire', 'prune', 'merge'],
+              ],
+              'limit' => [
+                'type' => 'integer',
+                'description' => 'Maximum findings to return (default 10, max 50).',
+              ],
+            ],
+            'required' => [],
+          ],
+        ],
+      ],
+      'execute' => 'ai_content_audit_execute_list_findings',
+      'module' => 'ai_content_audit',
+      'category' => 'content_audit',
+      'operation' => 'read',
+      'requirements' => 'ai_content_audit_can_propose_drafts',
     ],
 
     'audit_propose_edit' => [
@@ -221,7 +249,11 @@ function ai_content_audit_ai_tools_definitions() {
               ],
               'acid' => [
                 'type' => 'integer',
-                'description' => 'The audit candidate ACID to link this proposed edit to. Optional but recommended.',
+                'description' => 'Candidate ID for duplicate sets. Omit for a pending page finding from audit_list_findings.',
+              ],
+              'expected_vid' => [
+                'type' => 'integer',
+                'description' => 'Current revision ID (vid) returned by audit_get_node_content.',
               ],
               'proposed_title' => [
                 'type' => 'string',
@@ -240,15 +272,15 @@ function ai_content_audit_ai_tools_definitions() {
                 'description' => 'Brief explanation of what was changed and why.',
               ],
             ],
-            'required' => ['nid', 'reason'],
+            'required' => ['nid', 'expected_vid', 'reason'],
           ],
         ],
       ],
       'execute' => 'ai_content_audit_execute_propose_edit',
       'module' => 'ai_content_audit',
       'category' => 'content_audit',
-      'operation' => 'write',
-      'permission' => 'administer ai content audit',
+      'operation' => 'propose',
+      'requirements' => 'ai_content_audit_can_propose_drafts',
     ],
 
     'audit_classify_rot' => [
@@ -539,6 +571,9 @@ function ai_content_audit_execute_propose_action(array $args) {
   if (!$candidate) {
     return ['error' => "Candidate $acid not found."];
   }
+  if ($candidate['task_type'] === 'edit_proposed') {
+    return ['error' => 'Review the existing draft before changing this candidate.'];
+  }
   if ($candidate['is_canonical']) {
     return ['error' => "Cannot propose action on canonical node. Target a duplicate_candidate."];
   }
@@ -598,8 +633,8 @@ function ai_content_audit_execute_get_node_content(array $args) {
   }
 
   $node = node_load($nid);
-  if (!$node) {
-    return ['error' => "Node $nid not found."];
+  if (!$node || (int) $node->status !== NODE_PUBLISHED || !node_access('view', $node)) {
+    return ['error' => 'The published page is no longer available.'];
   }
 
   $fields = ai_content_audit_collect_editable_text_fields($node);
@@ -632,6 +667,7 @@ function ai_content_audit_execute_get_node_content(array $args) {
     'status'    => (int) $node->status,
     'rendered_content' => $rendered_content,
     'primary_edit_target' => $primary_edit_target,
+    'draft_unavailable_reason' => ai_content_audit_draft_unavailable_reason($node),
     'primary_edit_field' => $primary_edit_field,
     'fields'    => $fields,
     'paragraph_targets' => $paragraph_targets,
@@ -641,164 +677,267 @@ function ai_content_audit_execute_get_node_content(array $args) {
 }
 
 /**
- * Execute: propose edit — save proposed content as a draft node revision.
+ * Execute: list pending findings from the latest completed scan.
+ */
+function ai_content_audit_execute_list_findings(array $args) {
+  $run_id = ai_content_audit_latest_cluster_run_id();
+  if (!$run_id || !db_table_exists('ai_content_audit_node_score') || !user_access('access content')) {
+    return ['run_id' => NULL, 'findings' => []];
+  }
+
+  $limit = min(50, max(1, (int) ($args['limit'] ?? 10)));
+  $query = db_select('ai_content_audit_node_score', 's');
+  $query->innerJoin('node', 'n', 'n.nid = s.nid');
+  $query->addTag('node_access');
+  $query->addMetaData('base_table', 'node');
+  $query->fields('s', [
+    'sid', 'nid', 'title', 'bundle', 'rot_type', 'recommended_action',
+    'similarity_score', 'age_months', 'node_age_months', 'composite_score', 'merge_into_nid',
+  ]);
+  $query->condition('s.run_id', $run_id);
+  $query->condition('s.review_state', 'pending');
+  if (!empty($args['recommended_action'])) {
+    $query->condition('s.recommended_action', $args['recommended_action']);
+  }
+  $query->condition('n.status', NODE_PUBLISHED);
+  $pending_drafts = db_select('ai_content_audit_candidate', 'c')
+    ->fields('c', ['acid'])
+    ->where('c.nid = s.nid')
+    ->condition('c.task_type', 'edit_proposed')
+    ->condition('c.status', ['pending', 'approved'], 'IN');
+  $query->notExists($pending_drafts);
+  $query->orderBy('s.composite_score', 'DESC')->orderBy('s.nid')->range(0, $limit);
+  return ['run_id' => $run_id, 'findings' => $query->execute()->fetchAll(PDO::FETCH_ASSOC)];
+}
+
+/**
+ * Returns the reason a node cannot safely receive an automated forward draft.
+ */
+function ai_content_audit_draft_unavailable_reason(Node $node) {
+  if (!module_exists('draft_workflow') || !function_exists('_draft_workflow_type_enabled')) {
+    return t('Enable Draft Workflow before proposing an AI edit.');
+  }
+  if (!_draft_workflow_type_enabled($node->type)) {
+    return t('Enable Draft Workflow for this content type before proposing an AI edit.');
+  }
+  if (!draft_workflow_revision_edit_access($node)) {
+    return t('The current account cannot create drafts for this page.');
+  }
+
+  $paragraphs = ai_content_audit_revision_paragraphs('node', $node);
+  if ($paragraphs && !function_exists('paragraphs_host_is_active_revision')) {
+    return t('The installed Paragraphs module cannot safely save inactive paragraph revisions. Queue this page for a manual edit.');
+  }
+  foreach ($paragraphs as $revision_id) {
+    $paragraph = paragraphs_item_revision_load($revision_id);
+    if (!$paragraph || ai_content_audit_revision_paragraphs('paragraphs_item', $paragraph)) {
+      return t('This page contains missing or nested Paragraphs revisions. Queue it for a manual edit.');
+    }
+  }
+  return '';
+}
+
+/**
+ * Execute: stage an edit without replacing the current revision.
  */
 function ai_content_audit_execute_propose_edit(array $args) {
-  $acid  = (int) (!empty($args['acid']) ? $args['acid'] : 0);
-  $nid   = (int) (!empty($args['nid']) ? $args['nid'] : 0);
-  $reason = !empty($args['reason']) ? $args['reason'] : '';
-
+  $acid = (int) ($args['acid'] ?? 0);
+  $nid = (int) ($args['nid'] ?? 0);
+  $reason = (string) ($args['reason'] ?? '');
   if (!$nid) {
     return ['error' => 'nid required.'];
   }
 
-  $node = node_load($nid);
-  if (!$node) {
-    return ['error' => "Node $nid not found."];
-  }
+  $transaction = db_transaction();
+  try {
+    // Lock the active node row so proposals for the same page cannot race.
+    $current_vid = (int) db_select('node', 'n')->fields('n', ['vid'])
+      ->condition('nid', $nid)->forUpdate()->execute()->fetchField();
+    $node = $current_vid ? node_load($nid, NULL, TRUE) : FALSE;
+    if (!$node || (int) $node->status !== NODE_PUBLISHED || !node_access('view', $node)) {
+      return ['error' => 'The published page is no longer available.'];
+    }
+    if (array_key_exists('expected_vid', $args) && (int) $args['expected_vid'] !== $current_vid) {
+      return ['error' => 'The active revision changed. Read the page again before proposing an edit.'];
+    }
+    if ($error = ai_content_audit_draft_unavailable_reason($node)) {
+      return ['error' => $error];
+    }
+    if (db_select('ai_content_audit_candidate', 'c')->condition('nid', $nid)
+      ->condition('task_type', 'edit_proposed')->condition('status', ['pending', 'approved'], 'IN')
+      ->countQuery()->execute()->fetchField()) {
+      return ['error' => 'This page already has a pending AI draft.'];
+    }
 
-  $current_vid = $node->vid;
-  $target_context = !empty($args['target_context']) && is_array($args['target_context']) ? $args['target_context'] : [];
-  if (empty($target_context)) {
-    if (!empty($args['target_field'])) {
-      $target_context = [
-        'target_type' => 'node_field',
-        'field_name' => $args['target_field'],
-      ];
+    $candidate = [];
+    $score = [];
+    if ($acid) {
+      $candidate = db_select('ai_content_audit_candidate', 'c')->fields('c')
+        ->condition('acid', $acid)->condition('nid', $nid)->forUpdate()->execute()->fetchAssoc();
+      if (!$candidate || !in_array($candidate['status'], ['pending', 'edit_queued'], TRUE) || $candidate['task_type'] === 'edit_proposed') {
+        return ['error' => 'A matching candidate awaiting review is required.'];
+      }
     }
     else {
-      $target_context = ai_content_audit_pick_primary_edit_target($node);
-    }
-  }
-  $target_field = !empty($target_context['field_name']) ? $target_context['field_name'] : '';
-  $current_title = $node->title;
-  $current_body = '';
-  $current_summary = '';
-  if ($target_field && !empty($target_context)) {
-    $current_body = !empty($target_context['value']) ? $target_context['value'] : '';
-    $current_summary = isset($target_context['summary']) ? $target_context['summary'] : '';
-  }
-
-  // Decide whether the proposal is substantive BEFORE we mutate the node and
-  // BEFORE we write a new paragraph revision. Normalized comparison strips
-  // tags + collapses whitespace so cosmetic-only "edits" do not generate a
-  // dangling paragraph revision.
-  $proposed_title_raw = !empty($args['proposed_title']) ? $args['proposed_title'] : $current_title;
-  $proposed_body_raw = !empty($args['proposed_body']) ? $args['proposed_body'] : $current_body;
-  $proposed_summary_raw = isset($args['proposed_summary']) ? $args['proposed_summary'] : $current_summary;
-
-  if (
-    ai_content_audit_normalize_text_for_compare($proposed_title_raw) === ai_content_audit_normalize_text_for_compare($current_title) &&
-    ai_content_audit_normalize_text_for_compare($proposed_body_raw) === ai_content_audit_normalize_text_for_compare($current_body) &&
-    ai_content_audit_normalize_text_for_compare($proposed_summary_raw) === ai_content_audit_normalize_text_for_compare($current_summary)
-  ) {
-    return ['error' => 'No meaningful content change was proposed.'];
-  }
-
-  // Apply proposed field changes.
-  if (!empty($args['proposed_title'])) {
-    $node->title = substr($args['proposed_title'], 0, 255);
-  }
-
-  $paragraph_revision_id = 0;
-  $paragraph_previous_revision_id = !empty($target_context['revision_id']) ? (int) $target_context['revision_id'] : 0;
-  $paragraph_item_id = !empty($target_context['item_id']) ? (int) $target_context['item_id'] : 0;
-  if (!empty($args['proposed_body'])) {
-    if (!$target_field) {
-      return ['error' => 'No editable text field available for proposed content.'];
-    }
-    $proposed_summary = isset($args['proposed_summary']) ? $args['proposed_summary'] : NULL;
-    if (!empty($target_context['target_type']) && $target_context['target_type'] === 'paragraph_field') {
-      if (!ai_content_audit_set_paragraph_target_value($node, $target_context, $args['proposed_body'], $proposed_summary)) {
-        return ['error' => "Could not write proposed content to paragraph field $target_field."];
+      $run_id = ai_content_audit_latest_cluster_run_id();
+      if ($run_id && db_table_exists('ai_content_audit_node_score')) {
+        $score = db_select('ai_content_audit_node_score', 's')->fields('s')
+          ->condition('run_id', $run_id)->condition('nid', $nid)->condition('review_state', 'pending')
+          ->forUpdate()->execute()->fetchAssoc();
       }
-      // Note: cannot capture the new paragraph revision_id yet. The paragraph
-      // entity will not receive its new revision_id until paragraphs_field_presave
-      // fires during node_save() below — reading the host field reference here
-      // returns the old revision_id. We re-read after node_save().
+      if (!$score) {
+        return ['error' => 'This page does not have a pending finding in the latest completed audit.'];
+      }
     }
-    elseif (!ai_content_audit_set_text_field_value($node, $target_field, $args['proposed_body'], $proposed_summary)) {
-      return ['error' => "Could not write proposed content to field $target_field."];
-    }
-  }
 
-  // Save as a draft revision. When draft_workflow is enabled, is_active_revision
-  // = FALSE keeps the previously published revision as the current one so the
-  // live site keeps rendering the original until an admin explicitly activates
-  // the draft.
-  $node->revision = TRUE;
-  $node->is_new_revision = TRUE;
-  if (module_exists('draft_workflow')) {
+    $base_fingerprint = ai_content_audit_revision_fingerprint($node);
+    $live_paragraphs = ai_content_audit_revision_paragraphs('node', $node);
+    $live_paragraph_defaults = [];
+    if ($live_paragraphs) {
+      $live_paragraph_defaults = db_select('paragraphs_item', 'p')->fields('p', ['item_id', 'revision_id', 'archived'])
+        ->condition('item_id', array_keys($live_paragraphs), 'IN')->orderBy('item_id')
+        ->forUpdate()->execute()->fetchAllAssoc('item_id', PDO::FETCH_ASSOC);
+    }
+    $node = clone $node;
+    $target_context = $args['target_context'] ?? [];
+    if (!$target_context) {
+      if (!empty($args['target_field'])) {
+        $target_context = ['target_type' => 'node_field', 'field_name' => $args['target_field']];
+      }
+      else {
+        $target_context = ai_content_audit_pick_primary_edit_target($node);
+      }
+    }
+
+    $target_field = $target_context['field_name'] ?? '';
+    $paragraph_item_id = 0;
+    $paragraph_previous_revision_id = 0;
+    if (($target_context['target_type'] ?? '') === 'paragraph_field') {
+      // Resolve the coordinates against the current host, not caller data.
+      $matched = [];
+      $identity = ['host_field', 'host_langcode', 'delta', 'item_id', 'revision_id', 'field_name'];
+      foreach (ai_content_audit_collect_paragraph_text_targets($node) as $target) {
+        $same = TRUE;
+        foreach ($identity as $key) {
+          if (!isset($target_context[$key]) || (string) $target[$key] !== (string) $target_context[$key]) {
+            $same = FALSE;
+            break;
+          }
+        }
+        if ($same) {
+          $matched = $target;
+          break;
+        }
+      }
+      if (!$matched) {
+        return ['error' => 'The selected paragraph no longer matches the active revision. Read the page again.'];
+      }
+      $target_context = $matched;
+      $paragraph_item_id = $matched['item_id'];
+      $paragraph_previous_revision_id = $matched['revision_id'];
+      $current_body = $matched['value'];
+      $current_summary = $matched['summary'];
+    }
+    else {
+      $fields = ai_content_audit_collect_editable_text_fields($node);
+      $current_body = $fields[$target_field] ?? '';
+      $current_summary = $fields[$target_field . '__summary'] ?? '';
+    }
+    $title = !empty($args['proposed_title']) ? $args['proposed_title'] : $node->title;
+    $body = !empty($args['proposed_body']) ? filter_xss_admin($args['proposed_body']) : $current_body;
+    $summary = isset($args['proposed_summary']) ? filter_xss_admin($args['proposed_summary']) : $current_summary;
+    if (ai_content_audit_normalize_text_for_compare($title) === ai_content_audit_normalize_text_for_compare($node->title) &&
+      ai_content_audit_normalize_text_for_compare($body) === ai_content_audit_normalize_text_for_compare($current_body) &&
+      ai_content_audit_normalize_text_for_compare($summary) === ai_content_audit_normalize_text_for_compare($current_summary)) {
+      return ['error' => 'No meaningful content change was proposed.'];
+    }
+    if (!empty($args['proposed_body']) || isset($args['proposed_summary'])) {
+      $replacement_summary = isset($args['proposed_summary']) ? $summary : NULL;
+      $updated = $paragraph_item_id
+        ? ai_content_audit_set_paragraph_target_value($node, $target_context, $body, $replacement_summary)
+        : ($target_field && ai_content_audit_set_text_field_value($node, $target_field, $body, $replacement_summary));
+      if (!$updated) {
+        return ['error' => 'The proposed text could not be written to an editable field.'];
+      }
+    }
+    $node->title = backdrop_substr($title, 0, 255);
+
+    if (!$acid) {
+      $acid = ai_content_audit_queue_rot_candidate($score);
+      if (!$acid) {
+        return ['error' => 'This page is already awaiting an editorial action.'];
+      }
+    }
+    $node->revision = TRUE;
+    $node->is_new_revision = TRUE;
     $node->is_active_revision = FALSE;
-    // Preserve the existing published status — the draft itself is not what
-    // controls visibility; the active revision does.
-    $original_status = isset($node->original->status) ? $node->original->status : $node->status;
-    $node->status = $original_status;
-  }
-  else {
-    // Without draft_workflow we can't keep the old revision active, so at
-    // least mark this revision unpublished.
-    $node->status = 0;
-  }
-  $node->log = 'AI proposed edit: ' . substr($reason, 0, 255);
-
-  try {
+    $node->log = 'AI proposed edit: ' . backdrop_substr($reason, 0, 255);
     node_save($node);
-  }
-  catch (\Exception $e) {
-    return ['error' => 'Could not save proposed revision: ' . $e->getMessage()];
-  }
+    $proposed_vid = (int) $node->vid;
+    $active_vid = (int) db_select('node', 'n')->fields('n', ['vid'])
+      ->condition('nid', $nid)->execute()->fetchField();
+    if ($proposed_vid === $current_vid || $active_vid !== $current_vid) {
+      throw new RuntimeException('The proposed revision did not remain inactive.');
+    }
 
-  $proposed_vid = $node->vid;
-
-  // Now that node_save() has fired paragraphs_field_presave, the paragraph
-  // entity has its new revision_id. Capture it for before_state so reject can
-  // unwind the orphan paragraph revision.
-  if ($paragraph_item_id && module_exists('paragraphs')) {
-    $paragraph_revision_id = (int) db_query(
-      'SELECT revision_id FROM {paragraphs_item} WHERE item_id = :id',
-      [':id' => $paragraph_item_id]
-    )->fetchField();
-  }
-
-  $review_url = url('node/' . $nid . '/revisions/' . $proposed_vid . '/edit_revision', ['absolute' => TRUE]);
-  $revisions_url = url('node/' . $nid . '/revisions', ['absolute' => TRUE]);
-  $activate_url = url('node/' . $nid . '/revisions/' . $proposed_vid . '/activate', ['absolute' => TRUE]);
-  $diff_url = module_exists('diff')
-    ? url('node/' . $nid . '/revisions/view/' . $current_vid . '/' . $proposed_vid, ['absolute' => TRUE])
-    : '';
-
-  // Update the candidate record if an acid was provided.
-  if ($acid) {
-    $candidate = db_query('SELECT task_type, status FROM {ai_content_audit_candidate} WHERE acid = :acid', [':acid' => $acid])->fetchAssoc();
+    $paragraph_proposed_revision_id = 0;
+    if ($live_paragraphs) {
+      $current_defaults = db_select('paragraphs_item', 'p')->fields('p', ['item_id', 'revision_id', 'archived'])
+        ->condition('item_id', array_keys($live_paragraphs), 'IN')->orderBy('item_id')
+        ->execute()->fetchAllAssoc('item_id', PDO::FETCH_ASSOC);
+      if ($live_paragraph_defaults !== $current_defaults) {
+        throw new RuntimeException('Saving the draft changed a live paragraph revision.');
+      }
+      $draft_paragraphs = ai_content_audit_revision_paragraphs('node', $node);
+      if ($paragraph_item_id) {
+        $paragraph_proposed_revision_id = $draft_paragraphs[$paragraph_item_id] ?? 0;
+        if (!$paragraph_proposed_revision_id || $paragraph_proposed_revision_id === $paragraph_previous_revision_id) {
+          throw new RuntimeException('The draft did not save a separate paragraph revision.');
+        }
+      }
+    }
+    unset($target_context['value'], $target_context['summary']);
     db_update('ai_content_audit_candidate')->fields([
-      'task_type'             => 'edit_proposed',
-      'before_state'          => json_encode([
+      'task_type' => 'edit_proposed',
+      'before_state' => json_encode([
         'current_vid' => $current_vid,
+        'base_fingerprint' => $base_fingerprint,
         'proposed_vid' => $proposed_vid,
         'target_field' => $target_field,
         'target_context' => $target_context,
         'paragraph_item_id' => $paragraph_item_id,
         'paragraph_previous_revision_id' => $paragraph_previous_revision_id,
-        'paragraph_proposed_revision_id' => $paragraph_revision_id,
-        'original_task_type' => !empty($candidate['task_type']) ? $candidate['task_type'] : '',
-        'original_status' => !empty($candidate['status']) ? $candidate['status'] : 'pending',
-      ]),
-      'proposed_action_detail' => substr($reason, 0, 1024),
-      'status'                => 'pending',
-      'updated'               => REQUEST_TIME,
+        'paragraph_proposed_revision_id' => $paragraph_proposed_revision_id,
+        'original_task_type' => $candidate['task_type'] ?? 'edit_queued',
+        'original_status' => $candidate['status'] ?? 'edit_queued',
+      ], JSON_THROW_ON_ERROR),
+      'proposed_action_detail' => backdrop_substr($reason, 0, 1024),
+      'status' => 'pending',
+      'error_message' => NULL,
+      'updated' => REQUEST_TIME,
     ])->condition('acid', $acid)->execute();
+    if (db_table_exists('ai_content_audit_node_score')) {
+      db_update('ai_content_audit_node_score')->fields(['review_state' => 'actioned', 'updated' => REQUEST_TIME])
+        ->condition('run_id', $score['run_id'] ?? $candidate['run_id'])
+        ->condition('nid', $nid)->condition('review_state', 'pending')->execute();
+    }
+  }
+  catch (Throwable $e) {
+    $transaction->rollback();
+    entity_get_controller('node')->resetCache([$nid]);
+    watchdog_exception('ai_content_audit', $e);
+    return ['error' => 'Could not save an inactive draft and its review item. Check the site log.'];
   }
 
   return [
-    'nid'          => $nid,
-    'current_vid'  => $current_vid,
+    'acid' => $acid,
+    'nid' => $nid,
+    'current_vid' => $current_vid,
     'proposed_vid' => $proposed_vid,
-    'review_url'   => $review_url,
-    'revisions_url' => $revisions_url,
-    'activate_url' => $activate_url,
-    'diff_url'     => $diff_url,
-    'message'      => "Proposed forward revision saved. Review it in Draft Workflow at: $review_url",
+    'review_url' => url('node/' . $nid . '/revisions/' . $proposed_vid . '/edit_revision', ['absolute' => TRUE]),
+    'revisions_url' => url('node/' . $nid . '/revisions', ['absolute' => TRUE]),
+    'diff_url' => url('admin/config/ai/content-audit/proposed-edit/' . $acid . '/diff', ['absolute' => TRUE]),
+    'message' => 'Draft saved. Review, edit, or reject it from the Content Audit Action Queue.',
   ];
 }
 

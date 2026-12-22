@@ -581,7 +581,7 @@ function ai_content_audit_store_node_scores($run_id, array $nodes, array $duplic
       $similarity_score,
       $age_score,
       $node_age_months,
-      $traffic_score,
+      isset($views[$nid]) ? $traffic_score : NULL,
       (int) ($merge_into[$nid] ?? 0)
     );
 
@@ -639,7 +639,7 @@ function ai_content_audit_node_rot_classify($similarity_score, $age_score, $cont
  * full staleness threshold and has very low traffic receives it. It is a
  * recommendation, not an automatic unpublish action.
  */
-function ai_content_audit_node_recommend_action($rot_type, $is_duplicate, $similarity_score, $age_score, $node_age_months = 0.0, $traffic_score = 0.0, $merge_into_nid = 0) {
+function ai_content_audit_node_recommend_action($rot_type, $is_duplicate, $similarity_score, $age_score, $node_age_months = 0.0, $traffic_score = NULL, $merge_into_nid = 0) {
   switch ($rot_type) {
     case 'redundant':
     case 'redundant_outdated':
@@ -655,14 +655,14 @@ function ai_content_audit_node_recommend_action($rot_type, $is_duplicate, $simil
     case 'outdated':
       if ((float) $age_score >= 1.0
         && (float) $node_age_months >= AI_CONTENT_AUDIT_RETIRE_MIN_NODE_AGE_MONTHS
-        && (float) $traffic_score <= AI_CONTENT_AUDIT_RETIRE_MAX_TRAFFIC_SCORE) {
+        && $traffic_score !== NULL && (float) $traffic_score <= AI_CONTENT_AUDIT_RETIRE_MAX_TRAFFIC_SCORE) {
         return 'retire';
       }
       return 'refresh';
     case 'trivial':
       return (float) $age_score >= 1.0
         && (float) $node_age_months >= AI_CONTENT_AUDIT_RETIRE_MIN_NODE_AGE_MONTHS
-        && (float) $traffic_score <= AI_CONTENT_AUDIT_RETIRE_MAX_TRAFFIC_SCORE
+        && $traffic_score !== NULL && (float) $traffic_score <= AI_CONTENT_AUDIT_RETIRE_MAX_TRAFFIC_SCORE
         ? 'retire'
         : 'review';
     default:
@@ -671,10 +671,12 @@ function ai_content_audit_node_recommend_action($rot_type, $is_duplicate, $simil
 }
 
 /**
- * Return imported pageviews keyed by node ID.
+ * Return imported pageviews for matched paths, keyed by node ID.
+ *
+ * Omit nodes with no matching record to distinguish unknown traffic from zero.
  */
 function ai_content_audit_get_node_pageviews(array $nids) {
-  $views = array_fill_keys(array_map('intval', $nids), 0);
+  $views = [];
   if (empty($nids) || !db_table_exists('ai_content_audit_traffic')) {
     return $views;
   }
@@ -702,8 +704,8 @@ function ai_content_audit_get_node_pageviews(array $nids) {
   )->fetchAllKeyed();
   foreach ($paths as $nid => $node_paths) {
     foreach ($node_paths as $path) {
-      if (!empty($traffic[$path])) {
-        $views[$nid] = max($views[$nid], (int) $traffic[$path]);
+      if (isset($traffic[$path])) {
+        $views[$nid] = max($views[$nid] ?? 0, (int) $traffic[$path]);
       }
     }
   }

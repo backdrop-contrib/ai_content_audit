@@ -94,6 +94,40 @@ function ai_content_audit_get_node_audit_fingerprint($nid) {
 }
 
 /**
+ * Hash live values that an inactive draft could replace on activation.
+ *
+ * An editor can update the active revision without creating a new VID.
+ */
+function ai_content_audit_revision_fingerprint(Node $node) {
+  $values = [
+    'title' => $node->title,
+    'uid' => $node->uid,
+    'status' => $node->status,
+    'promote' => $node->promote,
+    'sticky' => $node->sticky,
+    'langcode' => $node->langcode,
+    'created' => $node->created,
+    'changed' => $node->changed,
+  ];
+  $fields = field_info_instances('node', $node->type);
+  ksort($fields);
+  foreach ($fields as $field_name => $instance) {
+    $values['fields'][$field_name] = $node->{$field_name} ?? [];
+  }
+  foreach (ai_content_audit_revision_paragraphs('node', $node) as $item_id => $revision_id) {
+    $paragraph = paragraphs_item_revision_load($revision_id);
+    if ($paragraph) {
+      $fields = field_info_instances('paragraphs_item', $paragraph->bundle);
+      ksort($fields);
+      foreach ($fields as $field_name => $instance) {
+        $values['paragraphs'][$item_id][$field_name] = $paragraph->{$field_name} ?? [];
+      }
+    }
+  }
+  return hash('sha256', serialize($values));
+}
+
+/**
  * Collect editable text fields from a node (or paragraph entity).
  *
  * Pass $entity_type 'paragraphs_item' for paragraph items — they carry their
@@ -260,7 +294,11 @@ function ai_content_audit_pick_primary_edit_target($node, array $fields = [], ar
  * because the paragraph object doesn't carry the node bundle key.
  */
 function ai_content_audit_set_text_field_value(&$entity, $field_name, $value, $summary = NULL, $entity_type = 'node') {
-  if (empty($field_name) || empty($entity->{$field_name})) {
+  [, , $bundle] = entity_extract_ids($entity_type, $entity);
+  if (!$field_name || !field_info_instance($entity_type, $field_name, $bundle)) {
+    return FALSE;
+  }
+  if (empty($entity->{$field_name})) {
     $entity->{$field_name} = [];
   }
   $lang = field_language($entity_type, $entity, $field_name);
@@ -307,6 +345,7 @@ function ai_content_audit_set_paragraph_target_value(&$node, array $target_conte
   if (!$paragraph) {
     return FALSE;
   }
+  $paragraph = clone $paragraph;
 
   if (!ai_content_audit_set_text_field_value($paragraph, $target_context['field_name'], $value, $summary, 'paragraphs_item')) {
     return FALSE;

@@ -209,7 +209,7 @@ function ai_content_audit_auto_draft_cluster_edit(array $cluster) {
   }
 
   $canonical_content = ai_content_audit_execute_get_node_content(['nid' => (int) $canonical['nid']]);
-  if (!empty($canonical_content['error']) || empty($canonical_content['rendered_content']) || empty($canonical_content['primary_edit_target'])) {
+  if (!empty($canonical_content['error']) || empty($canonical_content['rendered_content']) || empty($canonical_content['primary_edit_target']) || !empty($canonical_content['draft_unavailable_reason'])) {
     return FALSE;
   }
   $target_context = $canonical_content['primary_edit_target'];
@@ -277,6 +277,7 @@ function ai_content_audit_auto_draft_cluster_edit(array $cluster) {
   $result = ai_content_audit_execute_propose_edit([
     'acid' => (int) $canonical['acid'],
     'nid' => (int) $canonical['nid'],
+    'expected_vid' => (int) $canonical_content['vid'],
     'target_context' => $target_context,
     'target_field' => $target_field,
     'proposed_title' => $proposed_title,
@@ -336,6 +337,9 @@ function ai_content_audit_auto_draft_node_edit(array $score) {
     return ['error' => 'This page does not have editable text content for an AI draft.'];
   }
 
+  if (!empty($node_content['draft_unavailable_reason'])) {
+    return ['error' => $node_content['draft_unavailable_reason']];
+  }
   $target_context = $node_content['primary_edit_target'];
   $target_field = !empty($node_content['primary_edit_field'])
     ? $node_content['primary_edit_field']
@@ -375,16 +379,10 @@ function ai_content_audit_auto_draft_node_edit(array $score) {
     $reason = t('AI-suggested refresh based on the page ROT assessment.');
   }
 
-  if (!$acid) {
-    $acid = ai_content_audit_queue_rot_candidate($score);
-    if (!$acid) {
-      return ['error' => 'Could not create an editorial queue item for this page.'];
-    }
-  }
-
   $result = ai_content_audit_execute_propose_edit([
     'acid' => $acid,
     'nid' => (int) $score['nid'],
+    'expected_vid' => (int) $node_content['vid'],
     'target_context' => $target_context,
     'target_field' => $target_field,
     'proposed_title' => $proposed_title,

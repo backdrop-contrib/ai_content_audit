@@ -1,0 +1,76 @@
+<?php
+
+/**
+ * Tests incremental scan progress and exact duplicate findings.
+ */
+class AIContentAuditScannerTestCase extends BackdropWebTestCase {
+
+  public function setUp() {
+    parent::setUp(['ai', 'ai_content_audit']);
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scanner');
+  }
+
+  public function testIncrementalScan() {
+    $this->backdropCreateContentType(['type' => 'audit_page', 'name' => 'Audit page']);
+    config('ai_content_audit.settings')
+      ->set('bundle_filter_mode', 'include')
+      ->set('excluded_bundles', ['audit_page' => 'audit_page'])
+      ->save();
+
+    $first = $this->backdropCreateNode(['type' => 'audit_page', 'title' => 'Repeated page', 'status' => 1]);
+    $second = $this->backdropCreateNode(['type' => 'audit_page', 'title' => 'Repeated page', 'body' => $first->body, 'status' => 1]);
+    $short = $this->backdropCreateNode([
+      'type' => 'audit_page',
+      'title' => 'Short page',
+      'status' => 1,
+      'body' => [LANGUAGE_NONE => [['value' => 'Short text.', 'format' => 'plain_text']]],
+    ]);
+    $old = $this->backdropCreateNode(['type' => 'audit_page', 'title' => 'Old page', 'status' => 1]);
+    $old_timestamp = strtotime('-12 years', REQUEST_TIME);
+    db_update('node')->fields(['created' => $old_timestamp, 'changed' => $old_timestamp])
+      ->condition('nid', $old->nid)->execute();
+    $this->backdropCreateNode(['type' => 'audit_page', 'title' => 'Unpublished page', 'status' => 0]);
+
+    $run_id = ai_content_audit_start_run();
+    $lock_name = 'ai_content_audit_batch_' . $run_id;
+    db_insert('semaphore')->fields([
+      'name' => $lock_name,
+      'value' => 'another-worker',
+      'expire' => microtime(TRUE) + 60,
+    ])->execute();
+    try {
+      $busy = ai_content_audit_process_batch($run_id, 1);
+      $this->assertIdentical($busy['processed'], 0);
+      $this->assertFalse($busy['finalized']);
+      $this->assertIdentical((int) ai_content_audit_active_run()['processed_nodes'], 0);
+    }
+    finally {
+      db_delete('semaphore')->condition('name', $lock_name)->execute();
+    }
+
+    $partial = ai_content_audit_process_batch($run_id, 1);
+    $this->assertIdentical($partial, ['processed' => 1, 'total' => 4, 'finalized' => FALSE]);
+    $this->assertTrue((bool) ai_content_audit_active_run());
+
+    $complete = ai_content_audit_process_batch($run_id, 10);
+    $this->assertIdentical($complete, ['processed' => 4, 'total' => 4, 'finalized' => TRUE]);
+    $run = db_query('SELECT * FROM {ai_content_audit_run} WHERE run_id = :id', [':id' => $run_id])->fetchAssoc();
+    $this->assertIdentical($run['status'], 'complete');
+    $this->assertIdentical((int) $run['cluster_count'], 1);
+    $this->assertIdentical((int) $run['processed_nodes'], 4);
+    $scored = db_query('SELECT nid, rot_type, recommended_action FROM {ai_content_audit_node_score} WHERE run_id = :id ORDER BY nid', [':id' => $run_id])->fetchAllAssoc('nid');
+    $this->assertIdentical(array_map('intval', array_keys($scored)), [(int) $first->nid, (int) $second->nid, (int) $short->nid, (int) $old->nid]);
+    $this->assertIdentical($scored[$first->nid]->rot_type, 'redundant');
+    $this->assertIdentical($scored[$short->nid]->rot_type, 'trivial');
+    $this->assertIdentical($scored[$old->nid]->rot_type, 'outdated');
+    $this->assertIdentical($scored[$old->nid]->recommended_action, 'refresh', 'Missing traffic data is insufficient for a retire recommendation.');
+
+    db_insert('ai_content_audit_traffic')->fields(['path' => '/node/' . $old->nid, 'pageviews' => 0])->execute();
+    $second_run = ai_content_audit_start_run();
+    ai_content_audit_process_batch($second_run, 10);
+    $action = db_query('SELECT recommended_action FROM {ai_content_audit_node_score} WHERE run_id = :id AND nid = :nid', [':id' => $second_run, ':nid' => $old->nid])->fetchField();
+    $this->assertIdentical($action, 'retire', 'A matching zero-traffic record supports a retire recommendation for an old page.');
+    $this->assertFalse(ai_content_audit_process_batch($run_id, 1)['finalized']);
+  }
+
+}

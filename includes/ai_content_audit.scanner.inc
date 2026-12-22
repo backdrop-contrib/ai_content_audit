@@ -79,81 +79,78 @@ function ai_content_audit_start_run($profile = 'default') {
  * Returns array with keys: processed, total, finalized.
  */
 function ai_content_audit_process_batch($run_id, $batch_size = 50) {
-  // Acquire a per-run lock so concurrent workers (the self-chained async job
-  // and the admin submit / cron paths) cannot read the same pending_nids slice
-  // simultaneously. The lock is released as soon as the claim is written to the
-  // DB so the slow Search API calls happen outside the critical section.
+  // Hold the same lock through edge collection and progress updates. Leave
+  // the batch pending until processing succeeds so it can be retried.
   $lock_name = 'ai_content_audit_batch_' . $run_id;
-  if (!lock_acquire($lock_name)) {
-    return ['processed' => 0, 'total' => 0, 'finalized' => FALSE];
+  $lock_timeout = 300.0;
+  $no_progress = ['processed' => 0, 'total' => 0, 'finalized' => FALSE];
+  if (!lock_acquire($lock_name, $lock_timeout)) {
+    return $no_progress;
   }
 
-  $run = db_query(
-    'SELECT * FROM {ai_content_audit_run} WHERE run_id = :rid',
-    [':rid' => $run_id]
-  )->fetchAssoc();
+  try {
+    $run = db_query(
+      'SELECT * FROM {ai_content_audit_run} WHERE run_id = :rid',
+      [':rid' => $run_id]
+    )->fetchAssoc();
+    if (!$run || $run['status'] !== 'collecting') {
+      return $no_progress;
+    }
 
-  if (!$run || $run['status'] !== 'collecting') {
-    lock_release($lock_name);
-    return ['processed' => 0, 'total' => 0, 'finalized' => FALSE];
-  }
+    $pending = $run['pending_nids'] ? unserialize($run['pending_nids'], ['allowed_classes' => FALSE]) : [];
+    $pending = is_array($pending) ? $pending : [];
+    $batch = array_splice($pending, 0, max(1, (int) $batch_size));
 
-  $pending = $run['pending_nids'] ? unserialize($run['pending_nids'], ['allowed_classes' => FALSE]) : [];
-  $pending = is_array($pending) ? $pending : [];
+    if ($batch) {
+      // Vector edges are per-page evidence. Exact duplicate groups are built
+      // from normalized content fingerprints during finalization.
+      $config = config('ai_content_audit.settings');
+      $similarity_threshold = (float) ($config->get('similarity_threshold') ?: 0.75);
+      $index_id = $config->get('search_api_index') ?: '';
+      $bundle_filter_mode = $config->get('bundle_filter_mode') ?: 'exclude';
+      $filtered_bundles = array_keys(array_filter($config->get('excluded_bundles') ?: []));
+      $all_nodes = ai_content_audit_inventory_nodes($filtered_bundles, $bundle_filter_mode);
 
-  if (empty($pending)) {
-    lock_release($lock_name);
-    ai_content_audit_finalize_run($run_id);
+      foreach ($batch as $nid) {
+        if (!lock_acquire($lock_name, $lock_timeout)) {
+          return $no_progress;
+        }
+        if (isset($all_nodes[$nid])) {
+          _ai_content_audit_search_edges($run_id, $nid, $all_nodes[$nid], $all_nodes, $similarity_threshold, $index_id);
+        }
+      }
+    }
+
+    if (!lock_acquire($lock_name, $lock_timeout)) {
+      return $no_progress;
+    }
+    $processed = (int) $run['processed_nodes'] + count($batch);
+    db_update('ai_content_audit_run')->fields([
+      'pending_nids' => $pending ? serialize($pending) : NULL,
+      'processed_nodes' => $processed,
+    ])->condition('run_id', $run_id)->execute();
+
+    if (!$pending) {
+      ai_content_audit_finalize_run($run_id);
+    }
+
     return [
-      'processed' => (int) $run['processed_nodes'],
+      'processed' => $processed,
       'total'     => (int) $run['total_nodes'],
-      'finalized' => TRUE,
+      'finalized' => !$pending,
     ];
   }
-
-  // Splice and persist the claimed batch while still holding the lock so no
-  // other worker can claim the same NIDs.
-  $batch = array_splice($pending, 0, (int) $batch_size);
-  $finalized = empty($pending);
-
-  db_update('ai_content_audit_run')->fields([
-    'pending_nids' => $finalized ? NULL : serialize($pending),
-  ])->condition('run_id', $run_id)->execute();
-
-  lock_release($lock_name);
-
-  // Collect pairwise similarity evidence for per-page ROT scoring. These edges
-  // are deliberately not converted into transitive clusters: related pages
-  // can share a topic without being duplicates. Exact-content groups are built
-  // during finalization from normalized fingerprints.
-  $config = config('ai_content_audit.settings');
-  $similarity_threshold = (float) ($config->get('similarity_threshold') ?: 0.75);
-  $index_id = $config->get('search_api_index') ?: '';
-  $bundle_filter_mode = $config->get('bundle_filter_mode') ?: 'exclude';
-  $filtered_bundles = array_keys(array_filter($config->get('excluded_bundles') ?: []));
-  $all_nodes = ai_content_audit_inventory_nodes($filtered_bundles, $bundle_filter_mode);
-
-  foreach ($batch as $nid) {
-    if (isset($all_nodes[$nid])) {
-      _ai_content_audit_search_edges($run_id, $nid, $all_nodes[$nid], $all_nodes, $similarity_threshold, $index_id);
-    }
+  catch (\Throwable $exception) {
+    // A partial finalization must never be treated as a finished report.
+    db_update('ai_content_audit_run')->fields([
+      'status' => 'failed',
+      'finished' => REQUEST_TIME,
+    ])->condition('run_id', $run_id)->condition('status', 'finalizing')->execute();
+    throw $exception;
   }
-
-  $processed = (int) $run['processed_nodes'] + count($batch);
-
-  db_update('ai_content_audit_run')->fields([
-    'processed_nodes' => $processed,
-  ])->condition('run_id', $run_id)->execute();
-
-  if ($finalized) {
-    ai_content_audit_finalize_run($run_id);
+  finally {
+    lock_release($lock_name);
   }
-
-  return [
-    'processed' => $processed,
-    'total'     => (int) $run['total_nodes'],
-    'finalized' => $finalized,
-  ];
 }
 
 /**
