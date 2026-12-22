@@ -37,6 +37,10 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
 
     $this->backdropCreateContentType(['type' => 'post', 'name' => 'Post']);
     $this->backdropCreateContentType(['type' => 'paragraph_host', 'name' => 'Paragraph Host']);
+    // Draft Workflow is off for a content type until it is enabled.
+    foreach (['post', 'paragraph_host'] as $type) {
+      config_set('node.type.' . $type, 'settings.draft_workflow_enabled', TRUE);
+    }
     $this->createParagraphBundle();
     $this->createParagraphField();
 
