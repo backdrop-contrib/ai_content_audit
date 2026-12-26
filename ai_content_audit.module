@@ -17,6 +17,7 @@
  * Heavy logic is split across loaded-on-demand includes:
  *   - includes/ai_content_audit.scanner.inc   — scan / cluster pipeline.
  *   - includes/ai_content_audit.scoring.inc   — scoring + ROT classify.
+ *   - includes/ai_content_audit.traffic.inc   — traffic storage + GA4 import.
  *   - includes/ai_content_audit.llm.inc       — summaries + AI draft edits.
  *   - includes/ai_content_audit.execute.inc   — apply approved actions.
  *   - includes/ai_content_audit.tools.inc     — AI agent tool definitions.
@@ -223,8 +224,13 @@ function ai_content_audit_ensure_node_score_table() {
  *
  * Each tick either starts a new scan run or advances the current one by
  * cron_batch_size nodes. Finalization triggers automatically on last batch.
+ * Google Analytics traffic is imported daily, even when cron scans are off.
  */
 function ai_content_audit_cron() {
+  // Before the scan, so that a new run scores with current traffic.
+  module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.traffic');
+  ai_content_audit_cron_refresh_traffic();
+
   $config = config('ai_content_audit.settings');
   if (!$config->get('cron_enabled')) {
     return;

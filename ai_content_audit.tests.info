@@ -21,3 +21,9 @@ name = AI Content Audit incremental scan
 description = Verifies scan contention, progress, and exact duplicate findings without a configured AI provider.
 group = AI Content Audit
 file = tests/ai_content_audit_scanner.test
+
+[AIContentAuditTrafficTestCase]
+name = AI Content Audit traffic import
+description = Verify the Google Analytics import, its failure handling, and the traffic settings.
+group = AI Content Audit
+file = tests/ai_content_audit_traffic.test

@@ -18,7 +18,7 @@
  *   - ai_content_audit_edge       — raw pairwise similarity edges collected
  *                                    during incremental scan; discarded after
  *                                    finalize.
- *   - ai_content_audit_traffic    — uploaded GA4 pageviews CSV mapped by path.
+ *   - ai_content_audit_traffic    — GA4 pageviews by path (CSV or API).
  *
  * Update hooks N_1000–N_1004 cover schema bootstrap and the rename from the
  * older module key (ai_agents_content_audit → ai_content_audit).
@@ -141,7 +141,7 @@ function ai_content_audit_schema() {
   ];
 
   $schema['ai_content_audit_traffic'] = [
-    'description' => 'Uploaded analytics traffic data mapped by page path.',
+    'description' => 'Analytics traffic data mapped by page path.',
     'fields' => [
       'tid'      => ['type' => 'serial', 'not null' => TRUE],
       'path'     => ['type' => 'varchar', 'length' => 512, 'not null' => TRUE, 'default' => ''],

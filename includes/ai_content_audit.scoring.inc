@@ -308,7 +308,7 @@ function ai_content_audit_recommend_action($similarity_score, $age_score, $compo
 }
 
 /**
- * Score clusters by traffic using uploaded GA4 data.
+ * Score clusters by traffic using the stored GA4 data.
  */
 function ai_content_audit_score_traffic($run_id) {
   if (!db_table_exists('ai_content_audit_traffic')) {

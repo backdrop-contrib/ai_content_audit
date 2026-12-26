@@ -24,7 +24,7 @@
  *                                           draft revisions with diff links.
  *   - ai_content_audit_settings_form     — Settings: exact matching, cron,
  *                                           LLM model, auto-draft, GA4 traffic
- *                                           CSV upload, bundle filter.
+ *                                           source, bundle filter.
  *
  * Also defines the proposed-edit diff page callback
  * (ai_content_audit_proposed_edit_diff_page) for the per-candidate text diff.
@@ -45,11 +45,12 @@ function ai_content_audit_dashboard_form($form, &$form_state) {
   $traffic_uploaded = config_get('ai_content_audit.settings', 'traffic_uploaded');
   $traffic_count    = config_get('ai_content_audit.settings', 'traffic_path_count');
   $traffic_notice   = $traffic_uploaded
-    ? t('Traffic data: <strong>@count path(s)</strong> uploaded <strong>@date</strong> — scores reflect that snapshot.', [
+    ? t('Traffic data: <strong>@count path(s)</strong> from @source, loaded <strong>@date</strong>. Scores use the data that was loaded when the scan finished.', [
+        '@source' => _ai_content_audit_traffic_source_label(config_get('ai_content_audit.settings', 'traffic_loaded_from')),
         '@count' => $traffic_count,
         '@date'  => format_date($traffic_uploaded, 'short'),
       ])
-    : t('Traffic data: <em>none uploaded</em> — traffic scores will be 0. Upload a GA4 CSV on the <a href="@url">Settings</a> tab.', [
+    : t('Traffic data: <em>none</em> — traffic scores will be 0. Upload a GA4 CSV or connect Google Analytics on the <a href="@url">Settings</a> tab.', [
         '@url' => url('admin/config/ai/content-audit/settings'),
       ]);
   $form['snapshot'] = [
@@ -903,7 +904,7 @@ function ai_content_audit_cluster_detail_form($form, &$form_state, $cid) {
       . '<dt>' . t('Age score') . '</dt><dd>' . round($cluster['age_score'], 3)
         . ' <small>(' . t('smooth decay; 0.0 = recent, 1.0 = fully stale') . ')</small></dd>'
       . '<dt>' . t('Traffic score') . '</dt><dd>' . round($cluster['traffic_score'], 3)
-        . ' <small>(' . t('normalized GA4 pageviews; requires CSV upload') . ')</small></dd>'
+        . ' <small>(' . t('normalized GA4 pageviews; requires traffic data') . ')</small></dd>'
       . '<dt>' . t('Consolidation priority') . '</dt><dd><strong>' . round($cluster['composite_score'], 3) . '</strong>'
         . ' <small>(' . $weights_label . '; higher = more urgent action needed)</small></dd>'
       . '</dl>',
@@ -963,7 +964,7 @@ function ai_content_audit_cluster_detail_form($form, &$form_state, $cid) {
     }
   }
 
-  // Per-node traffic: look up pageviews from uploaded GA4 data.
+  // Per-node traffic: look up pageviews from the stored GA4 data.
   $node_traffic = array_fill_keys($all_nids, 0);
   if (!empty($all_nids) && db_table_exists('ai_content_audit_traffic') && db_query('SELECT COUNT(*) FROM {ai_content_audit_traffic}')->fetchField()) {
     $sources = array_map(function($nid) { return 'node/' . $nid; }, $all_nids);
@@ -1334,21 +1335,72 @@ function ai_content_audit_settings_form($form, &$form_state) {
 
   $form['traffic'] = [
     '#type' => 'fieldset',
-    '#title' => t('Traffic data (GA4 CSV)'),
-    '#description' => t('In GA4 go to Reports → Engagement → Pages and screens, set your date range, and click the download icon to export CSV. Upload it here to populate traffic scores in cluster rankings.'),
+    '#title' => t('Traffic data'),
+    '#description' => t('Pageviews feed the traffic scores. New data takes effect with the next scan.'),
   ];
   if ($traffic_uploaded) {
     $form['traffic']['current'] = [
-      '#markup' => '<p>' . t('<strong>Current data:</strong> @count path(s) uploaded on @date. Upload a new file to replace it.', [
+      '#markup' => '<p>' . t('<strong>Current data:</strong> @count path(s) from @source, loaded on @date. New data replaces it.', [
         '@count' => $traffic_count,
+        '@source' => _ai_content_audit_traffic_source_label($config->get('traffic_loaded_from')),
         '@date'  => format_date($traffic_uploaded, 'medium'),
       ]) . '</p>',
     ];
   }
-  $form['traffic']['ga4_csv'] = [
+  $form['traffic']['traffic_source'] = [
+    '#type' => 'radios',
+    '#title' => t('Source'),
+    '#options' => [
+      'csv' => t('CSV upload'),
+      'ga4' => t('Google Analytics 4 (imported daily by cron)'),
+    ],
+    '#default_value' => $config->get('traffic_source') ?: 'csv',
+  ];
+  $csv_only = ['visible' => [':input[name="traffic_source"]' => ['value' => 'csv']]];
+  $ga4_only = ['visible' => [':input[name="traffic_source"]' => ['value' => 'ga4']]];
+  $form['traffic']['csv'] = [
+    '#type' => 'container',
+    '#states' => $csv_only,
+  ];
+  $form['traffic']['csv']['ga4_csv'] = [
     '#type' => 'file',
     '#title' => t('GA4 Pages and screens CSV'),
-    '#description' => t('Accepted columns: "Page path and screen class" and "Views" (or "Sessions"). Other columns are ignored.'),
+    '#description' => t('In GA4 go to Reports → Engagement → Pages and screens, set your date range, and click the download icon to export CSV. Accepted columns: "Page path and screen class" and "Views" (or "Sessions"). Other columns are ignored.'),
+  ];
+  $form['traffic']['ga4'] = [
+    '#type' => 'container',
+    '#states' => $ga4_only,
+  ];
+  $form['traffic']['ga4']['ga4_property_id'] = [
+    '#type' => 'textfield',
+    '#title' => t('GA4 property ID'),
+    '#description' => t('The number under Admin → Property details in Google Analytics. This is not the measurement ID that starts with "G-".'),
+    '#default_value' => $config->get('ga4_property_id') ?: '',
+    '#size' => 20,
+  ];
+  $form['traffic']['ga4']['ga4_key'] = [
+    '#type' => 'key_select',
+    '#title' => t('Service account key'),
+    '#description' => t('A key that holds the full JSON key file of a Google Cloud service account. Turn on the Google Analytics Data API in that Google Cloud project, and add the service account email to the GA4 property as a Viewer.'),
+    '#default_value' => $config->get('ga4_key') ?: '',
+    '#empty_option' => t('- Select a key -'),
+  ];
+  $form['traffic']['ga4']['ga4_days'] = [
+    '#type' => 'select',
+    '#title' => t('Period'),
+    '#options' => [
+      30 => t('Last 30 days'),
+      90 => t('Last 90 days'),
+      180 => t('Last 180 days'),
+      365 => t('Last 365 days'),
+    ],
+    '#default_value' => $config->get('ga4_days') ?: 365,
+  ];
+  $form['traffic']['ga4']['ga4_refresh'] = [
+    '#type' => 'submit',
+    '#name' => 'ga4_refresh',
+    '#value' => t('Save and import now'),
+    '#submit' => ['ai_content_audit_settings_form_submit', 'ai_content_audit_settings_form_import_submit'],
   ];
 
   $form['scan'] = [
@@ -1551,7 +1603,7 @@ function ai_content_audit_settings_form($form, &$form_state) {
   $form['scoring']['weight_traffic'] = [
     '#type' => 'number',
     '#title' => t('Traffic weight (%)'),
-    '#description' => t('Weight assigned to normalized GA4 pageviews. Default is 20%. If no GA4 data has been uploaded, similarity and age weights automatically re-normalize so maximum priority remains 1.0.'),
+    '#description' => t('Weight assigned to normalized GA4 pageviews. Default is 20%. If there is no traffic data, similarity and age weights automatically re-normalize so maximum priority remains 1.0.'),
     '#default_value' => $config->get('weight_traffic') ?? 20,
     '#min' => 0,
     '#max' => 100,
@@ -1587,6 +1639,17 @@ function ai_content_audit_settings_form($form, &$form_state) {
  * Settings form validate handler.
  */
 function ai_content_audit_settings_form_validate($form, &$form_state) {
+  if ($form_state['values']['traffic_source'] === 'ga4') {
+    $property_id = trim($form_state['values']['ga4_property_id']);
+    if (!preg_match('/^\d+$/', $property_id)) {
+      form_set_error('ga4_property_id', t('Enter the numeric GA4 property ID.'));
+    }
+    form_set_value($form['traffic']['ga4']['ga4_property_id'], $property_id, $form_state);
+    if (empty($form_state['values']['ga4_key'])) {
+      form_set_error('ga4_key', t('Select the service account key for Google Analytics.'));
+    }
+  }
+
   $w_sim = isset($form_state['values']['weight_similarity']) ? (float) $form_state['values']['weight_similarity'] : 0;
   $w_age = isset($form_state['values']['weight_age']) ? (float) $form_state['values']['weight_age'] : 0;
   $w_traf = isset($form_state['values']['weight_traffic']) ? (float) $form_state['values']['weight_traffic'] : 0;
@@ -1619,23 +1682,11 @@ function ai_content_audit_settings_form_validate($form, &$form_state) {
 function ai_content_audit_settings_form_submit($form, &$form_state) {
   // Handle file upload before saving config.
   $tmp = isset($_FILES['files']['tmp_name']['ga4_csv']) ? $_FILES['files']['tmp_name']['ga4_csv'] : '';
-  if (!empty($tmp) && is_uploaded_file($tmp)) {
-    $parsed = _ai_content_audit_parse_ga4_csv($tmp);
-    if (!empty($parsed)) {
-      db_truncate('ai_content_audit_traffic')->execute();
-      $now = REQUEST_TIME;
-      foreach ($parsed as $path => $views) {
-        db_insert('ai_content_audit_traffic')->fields([
-          'path'      => $path,
-          'pageviews'  => (int) $views,
-          'uploaded'  => $now,
-        ])->execute();
-      }
-      $config = config('ai_content_audit.settings');
-      $config->set('traffic_uploaded', $now);
-      $config->set('traffic_path_count', count($parsed));
-      $config->save();
-      backdrop_set_message(t('Traffic data uploaded: @count path(s) imported.', ['@count' => count($parsed)]));
+  if ($form_state['values']['traffic_source'] === 'csv' && !empty($tmp) && is_uploaded_file($tmp)) {
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.traffic');
+    $count = ai_content_audit_save_traffic(_ai_content_audit_parse_ga4_csv($tmp), 'csv');
+    if ($count) {
+      backdrop_set_message(t('Traffic data uploaded: @count path(s) imported.', ['@count' => $count]));
     }
     else {
       backdrop_set_message(t('Could not parse GA4 CSV — check file format.'), 'warning');
@@ -1644,6 +1695,29 @@ function ai_content_audit_settings_form_submit($form, &$form_state) {
 
   // Let system_settings_form save remaining config values.
   system_settings_form_submit($form, $form_state);
+}
+
+/**
+ * Submit handler for "Save and import now". Runs after the settings are saved.
+ */
+function ai_content_audit_settings_form_import_submit($form, &$form_state) {
+  module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.traffic');
+  try {
+    $count = ai_content_audit_refresh_traffic();
+    backdrop_set_message(t('Imported pageviews for @count path(s) from Google Analytics.', ['@count' => $count]));
+  }
+  catch (Exception $e) {
+    backdrop_set_message(t('The Google Analytics import failed. Any previous traffic data is still in use. @message', ['@message' => $e->getMessage()]), 'error');
+  }
+}
+
+/**
+ * Return the display name of a traffic data source.
+ */
+function _ai_content_audit_traffic_source_label($source) {
+  $labels = ['csv' => t('a CSV upload'), 'ga4' => t('Google Analytics')];
+  // Data from before sources were recorded always came from a CSV file.
+  return $source ? ($labels[$source] ?? $source) : $labels['csv'];
 }
 
 /**
