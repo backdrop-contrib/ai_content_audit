@@ -308,94 +308,6 @@ function ai_content_audit_recommend_action($similarity_score, $age_score, $compo
 }
 
 /**
- * Fold per-node lifecycle verdicts into cluster recommendations.
- *
- * The lifecycle analyzer marks a node review_status 'analyzed' when its LLM
- * pass decided the content needs updating (ai_results holds the reasoning).
- * Clusters that similarity/age alone left at 'review' are upgraded to
- * 'refresh' when the canonical node is flagged or at least half the members
- * are — which also makes them eligible for auto-drafted canonical edits,
- * whose prompt already cites the lifecycle analysis.
- *
- * @return int
- *   Number of clusters upgraded.
- */
-function ai_content_audit_apply_lifecycle_signals($run_id) {
-  if (!module_exists('ai_content_lifecycle') || !db_table_exists('content_lifecycle')) {
-    return 0;
-  }
-
-  $rows = db_query(
-    'SELECT ca.cluster_id, ca.nid, ca.is_canonical, c.recommended_action
-       FROM {ai_content_audit_candidate} ca
-      INNER JOIN {ai_content_audit_cluster} c ON c.cid = ca.cluster_id
-      WHERE ca.run_id = :rid',
-    [':rid' => $run_id]
-  )->fetchAll(PDO::FETCH_ASSOC);
-  if (empty($rows)) {
-    return 0;
-  }
-
-  $nids = array_values(array_unique(array_map(function ($row) {
-    return (int) $row['nid'];
-  }, $rows)));
-  $flagged_nids = db_query(
-    "SELECT entity_id FROM {content_lifecycle} WHERE entity_type = 'node' AND review_status = 'analyzed' AND entity_id IN (:nids)",
-    [':nids' => $nids]
-  )->fetchCol();
-  if (empty($flagged_nids)) {
-    return 0;
-  }
-  $flagged = array_fill_keys(array_map('intval', $flagged_nids), TRUE);
-
-  $clusters = [];
-  foreach ($rows as $row) {
-    $cid = (int) $row['cluster_id'];
-    if (!isset($clusters[$cid])) {
-      $clusters[$cid] = [
-        'action' => (string) $row['recommended_action'],
-        'members' => 0,
-        'flagged' => 0,
-        'canonical_flagged' => FALSE,
-      ];
-    }
-    $clusters[$cid]['members']++;
-    if (!empty($flagged[(int) $row['nid']])) {
-      $clusters[$cid]['flagged']++;
-      if (!empty($row['is_canonical'])) {
-        $clusters[$cid]['canonical_flagged'] = TRUE;
-      }
-    }
-  }
-
-  $upgraded = 0;
-  foreach ($clusters as $cid => $info) {
-    if ($info['action'] !== 'review' || !$info['flagged']) {
-      continue;
-    }
-    if ($info['canonical_flagged'] || $info['flagged'] * 2 >= $info['members']) {
-      db_update('ai_content_audit_cluster')
-        ->fields([
-          'recommended_action' => 'refresh',
-          'rot_type' => 'outdated',
-          'updated' => REQUEST_TIME,
-        ])
-        ->condition('cid', $cid)
-        ->execute();
-      $upgraded++;
-    }
-  }
-
-  if ($upgraded) {
-    watchdog('ai_content_audit', 'Lifecycle signals upgraded @count cluster(s) to refresh for run @rid.', [
-      '@count' => $upgraded,
-      '@rid' => $run_id,
-    ]);
-  }
-  return $upgraded;
-}
-
-/**
  * Score clusters by traffic using uploaded GA4 data.
  */
 function ai_content_audit_score_traffic($run_id) {
@@ -532,13 +444,12 @@ function ai_content_audit_get_priority_weights($has_traffic = NULL) {
 /**
  * Store a ROT assessment for every node in a scan.
  *
- * Exact duplicate membership and semantic similarity are supplied separately
- * from the per-node ROT signals. Similarity can identify redundant pages for
- * review, but only exact fingerprints create the separate duplicate workflow.
+ * $similarity maps each nid to the 'score' and 'nid' of its closest page.
  * $merge_into maps near-duplicate nids a decision model confirmed as
- * interchangeable to the page they should merge into.
+ * interchangeable to the page they should merge into. Exact duplicates come
+ * from the run's stored clusters.
  */
-function ai_content_audit_store_node_scores($run_id, array $nodes, array $duplicate_nids = [], array $similarity_by_nid = [], array $merge_into = []) {
+function ai_content_audit_store_node_scores($run_id, array $nodes, array $similarity = [], array $merge_into = []) {
   if (empty($nodes)) {
     return 0;
   }
@@ -548,126 +459,270 @@ function ai_content_audit_store_node_scores($run_id, array $nodes, array $duplic
   $nids = array_keys($nodes);
   $views = ai_content_audit_get_node_pageviews($nids);
   $max_views = !empty($views) ? max($views) : 0;
-  $duplicate_map = array_fill_keys(array_map('intval', $duplicate_nids), TRUE);
-  $weights = ai_content_audit_get_priority_weights($max_views > 0);
-  $stored = 0;
+  $decisions = ai_content_audit_previous_decisions($nodes);
 
+  $rows = [];
   foreach ($nodes as $nid => $node) {
     $nid = (int) $nid;
-    $age_months = ai_content_audit_node_age_months($node['changed']);
-    $node_age_months = ai_content_audit_node_created_age_months($node['created']);
-    $age_score = ai_content_audit_node_age_score($node['changed']);
-    $traffic_score = $max_views > 0 ? round(($views[$nid] ?? 0) / $max_views, 4) : 0.0;
-    $is_duplicate = isset($duplicate_map[$nid]);
-    $similarity_score = $is_duplicate
-      ? 1.0
-      : max(0.0, min(1.0, (float) ($similarity_by_nid[$nid] ?? 0.0)));
-    $content_length = ai_content_audit_get_node_audit_text_length($nid);
-
-    // Priority uses the configured similarity, age, and traffic weights. A
-    // missing traffic import re-normalizes the other two weights. Content
-    // length remains a classification signal, not a substitute for similarity.
-    $composite = round(
-      ($similarity_score * $weights['similarity']) +
-      ($age_score * $weights['age']) +
-      ($traffic_score * $weights['traffic']),
-      4
-    );
-
-    $rot_type = ai_content_audit_node_rot_classify($similarity_score, $age_score, $content_length);
-    $recommended_action = ai_content_audit_node_recommend_action(
-      $rot_type,
-      $is_duplicate,
-      $similarity_score,
-      $age_score,
-      $node_age_months,
-      isset($views[$nid]) ? $traffic_score : NULL,
-      (int) ($merge_into[$nid] ?? 0)
-    );
-
-    db_insert('ai_content_audit_node_score')->fields([
+    $rows[$nid] = [
       'run_id' => $run_id,
       'nid' => $nid,
       'title' => substr($node['title'], 0, 512),
       'bundle' => substr($node['bundle'], 0, 128),
-      'similarity_score' => $similarity_score,
-      'age_months' => $age_months,
-      'node_age_months' => $node_age_months,
-      'age_score' => $age_score,
-      'traffic_score' => $traffic_score,
-      'composite_score' => $composite,
-      'rot_type' => $rot_type,
-      'recommended_action' => $recommended_action,
-      'merge_into_nid' => $recommended_action === 'merge' ? (int) ($merge_into[$nid] ?? 0) : 0,
-      'review_state' => 'pending',
+      'similarity_score' => max(0.0, min(1.0, (float) ($similarity[$nid]['score'] ?? 0.0))),
+      'similar_nid' => (int) ($similarity[$nid]['nid'] ?? 0),
+      'merge_into_nid' => (int) ($merge_into[$nid] ?? 0),
+      'age_months' => ai_content_audit_node_age_months($node['changed']),
+      'node_age_months' => ai_content_audit_node_created_age_months($node['created']),
+      'age_score' => ai_content_audit_node_age_score($node['changed']),
+      'traffic_score' => $max_views > 0 ? round(($views[$nid] ?? 0) / $max_views, 4) : 0.0,
+      'review_state' => $decisions[$nid]['review_state'] ?? 'pending',
       'created' => REQUEST_TIME,
-      'updated' => REQUEST_TIME,
-    ])->execute();
-    $stored++;
+      'updated' => $decisions[$nid]['updated'] ?? REQUEST_TIME,
+    ];
   }
 
-  return $stored;
+  foreach (ai_content_audit_assess_scores($run_id, $rows) as $row) {
+    db_insert('ai_content_audit_node_score')->fields($row)->execute();
+  }
+  return count($rows);
 }
 
 /**
- * Classify one scanned page using independent ROT evidence.
+ * Find review decisions that still apply to unchanged pages.
  *
- * Similarity is required for redundancy. Age alone may identify outdated
- * content, but it must not turn a fresh, substantial page into a trivial item.
- * Exact duplicates arrive with similarity 1.0 from the scanner.
+ * "Ignore" lasts until the page is edited. "Actioned" also needs an open item
+ * in the Action Queue, so a rejected or finished action returns the page to
+ * review.
+ *
+ * @param array $nodes
+ *   Inventory rows keyed by nid.
+ *
+ * @return array
+ *   Arrays with 'review_state' and 'updated', keyed by nid.
  */
-function ai_content_audit_node_rot_classify($similarity_score, $age_score, $content_length) {
-  $is_similar = (float) $similarity_score >= AI_CONTENT_AUDIT_ACTIONABLE_SIMILARITY_THRESHOLD;
-  $is_old = (float) $age_score >= 0.5;
+function ai_content_audit_previous_decisions(array $nodes) {
+  $rows = db_query(
+    "SELECT s.nid, s.review_state, s.updated FROM {ai_content_audit_node_score} s
+      INNER JOIN (SELECT MAX(sid) AS sid FROM {ai_content_audit_node_score} GROUP BY nid) latest ON latest.sid = s.sid
+      WHERE s.review_state IN ('dismissed', 'actioned')"
+  )->fetchAll(PDO::FETCH_ASSOC);
+  if (!$rows) {
+    return [];
+  }
 
-  if ($is_similar) {
-    return $is_old ? 'redundant_outdated' : 'redundant';
+  $open = db_query(
+    "SELECT DISTINCT nid FROM {ai_content_audit_candidate}
+      WHERE status IN ('approved', 'edit_queued')
+        OR (status = 'pending' AND task_type NOT IN ('canonical', 'duplicate_candidate', 'related'))"
+  )->fetchCol();
+  $open = array_fill_keys(array_map('intval', $open), TRUE);
+
+  $decisions = [];
+  foreach ($rows as $row) {
+    $nid = (int) $row['nid'];
+    if (!isset($nodes[$nid]) || (int) $nodes[$nid]['changed'] > (int) $row['updated']) {
+      continue;
+    }
+    if ($row['review_state'] === 'actioned' && !isset($open[$nid])) {
+      continue;
+    }
+    $decisions[$nid] = [
+      'review_state' => $row['review_state'],
+      'updated' => (int) $row['updated'],
+    ];
   }
-  if ($is_old) {
-    return 'outdated';
-  }
-  if ((int) $content_length < 300) {
-    return 'trivial';
-  }
-  return 'review';
+  return $decisions;
 }
 
 /**
- * Recommend a human-reviewed next step for one ROT page.
+ * Add the classification, recommendation, reason and priority to score rows.
  *
- * Retire is intentionally narrow: only legacy content that has reached the
- * full staleness threshold and has very low traffic receives it. It is a
- * recommendation, not an automatic unpublish action.
+ * @param string $run_id
+ *   The run the rows belong to; its clusters identify exact duplicates.
+ * @param array $rows
+ *   Score rows keyed by nid.
+ *
+ * @return array
+ *   The rows with 'rot_type', 'recommended_action', 'reason' and
+ *   'composite_score' set.
  */
-function ai_content_audit_node_recommend_action($rot_type, $is_duplicate, $similarity_score, $age_score, $node_age_months = 0.0, $traffic_score = NULL, $merge_into_nid = 0) {
-  switch ($rot_type) {
-    case 'redundant':
-    case 'redundant_outdated':
-      // Semantic similarity can classify a page as redundant, but only an
-      // exact fingerprint belongs to the consolidation workflow. Keep
-      // near-duplicate recommendations human-reviewed unless a decision
-      // model confirmed the pages are interchangeable; then only the weaker
-      // page of the pair (the one with a merge target) is recommended to merge.
-      if ($is_duplicate) {
-        return $similarity_score >= AI_CONTENT_AUDIT_PRUNE_SIMILARITY_THRESHOLD ? 'prune' : 'merge';
-      }
-      return $merge_into_nid > 0 ? 'merge' : 'review';
-    case 'outdated':
-      if ((float) $age_score >= 1.0
-        && (float) $node_age_months >= AI_CONTENT_AUDIT_RETIRE_MIN_NODE_AGE_MONTHS
-        && $traffic_score !== NULL && (float) $traffic_score <= AI_CONTENT_AUDIT_RETIRE_MAX_TRAFFIC_SCORE) {
-        return 'retire';
-      }
-      return 'refresh';
-    case 'trivial':
-      return (float) $age_score >= 1.0
-        && (float) $node_age_months >= AI_CONTENT_AUDIT_RETIRE_MIN_NODE_AGE_MONTHS
-        && $traffic_score !== NULL && (float) $traffic_score <= AI_CONTENT_AUDIT_RETIRE_MAX_TRAFFIC_SCORE
-        ? 'retire'
-        : 'review';
-    default:
-      return 'review';
+function ai_content_audit_assess_scores($run_id, array $rows) {
+  if (!$rows) {
+    return [];
   }
+  $nids = array_keys($rows);
+  $views = ai_content_audit_get_node_pageviews($nids);
+  $weights = ai_content_audit_get_priority_weights();
+  $checks = ai_content_audit_lifecycle_results($nids);
+  $canonical = db_query(
+    'SELECT ca.nid, c.canonical_nid FROM {ai_content_audit_candidate} ca
+      INNER JOIN {ai_content_audit_cluster} c ON c.cid = ca.cluster_id
+      WHERE ca.run_id = :rid AND ca.nid IN (:nids) AND c.canonical_nid > 0',
+    [':rid' => $run_id, ':nids' => $nids]
+  )->fetchAllKeyed();
+
+  $related = $canonical;
+  foreach ($rows as $row) {
+    $related[] = $row['similar_nid'];
+    $related[] = $row['merge_into_nid'];
+  }
+  $related = array_values(array_unique(array_filter(array_map('intval', $related))));
+  $titles = $related
+    ? db_query('SELECT nid, title FROM {node} WHERE nid IN (:nids)', [':nids' => $related])->fetchAllKeyed()
+    : [];
+
+  foreach ($rows as $nid => $row) {
+    $canonical_nid = (int) ($canonical[$nid] ?? 0);
+    if ($canonical_nid) {
+      $row['similarity_score'] = 1.0;
+      if ($canonical_nid !== (int) $nid) {
+        $row['similar_nid'] = $canonical_nid;
+      }
+    }
+    $rows[$nid] = array_merge($row, ai_content_audit_assess_page($row, [
+      'canonical_nid' => $canonical_nid,
+      'check' => $checks[$nid] ?? NULL,
+      'traffic_known' => isset($views[$nid]),
+      'content_length' => ai_content_audit_get_node_audit_text_length($nid),
+      'titles' => $titles,
+      'weights' => $weights,
+    ]));
+  }
+  return $rows;
+}
+
+/**
+ * Assess one page from its evidence.
+ *
+ * The first matching rule wins. Age or similarity alone never recommends a
+ * change: they lead to a review.
+ *
+ * @param array $row
+ *   A score row with its similarity, age and traffic values.
+ * @param array $evidence
+ *   - canonical_nid: the kept page of this page's exact duplicate set, or 0.
+ *   - check: the current content check, with 'issues' and 'open', or NULL.
+ *   - traffic_known: whether the traffic import covers this page.
+ *   - content_length: length of the page text.
+ *   - titles: titles of related pages, keyed by nid.
+ *   - weights: priority weights.
+ *
+ * @return array
+ *   'rot_type', 'recommended_action', 'reason' and 'composite_score'.
+ */
+function ai_content_audit_assess_page(array $row, array $evidence) {
+  $canonical_nid = (int) $evidence['canonical_nid'];
+  $check = $evidence['check'];
+  $issues = $check && $check['open'] ? $check['issues'] : [];
+  $title = function ($nid) use ($evidence) {
+    return '"' . ($evidence['titles'][$nid] ?? t('Unknown page')) . '" (#' . (int) $nid . ')';
+  };
+
+  $similarity = (float) $row['similarity_score'];
+  $age = (float) $row['age_score'];
+  $is_similar = $similarity >= AI_CONTENT_AUDIT_ACTIONABLE_SIMILARITY_THRESHOLD;
+  $is_old = $age >= 0.5;
+  $redundant = $is_old ? 'redundant_outdated' : 'redundant';
+  $can_retire = $age >= 1.0
+    && (float) $row['node_age_months'] >= AI_CONTENT_AUDIT_RETIRE_MIN_NODE_AGE_MONTHS
+    && !empty($evidence['traffic_known'])
+    && (float) $row['traffic_score'] <= AI_CONTENT_AUDIT_RETIRE_MAX_TRAFFIC_SCORE;
+
+  if ($canonical_nid && $canonical_nid !== (int) $row['nid']) {
+    $result = [$redundant, 'prune', t('Exact copy of !page.', ['!page' => $title($canonical_nid)])];
+  }
+  elseif ($row['merge_into_nid']) {
+    $result = [$redundant, 'merge', t('Covers the same subject as !page.', ['!page' => $title($row['merge_into_nid'])])];
+  }
+  elseif ($can_retire) {
+    $result = ['outdated', 'retire', t('Created over 10 years ago, not updated recently, and rarely visited.')];
+  }
+  elseif ($issues) {
+    $result = ['outdated', 'refresh', ai_content_audit_issues_reason($issues)];
+  }
+  elseif ($canonical_nid) {
+    $result = [$redundant, 'keep', t('Recommended page to keep from a set of exact copies.')];
+  }
+  elseif ($is_similar) {
+    $result = [$redundant, 'review', $row['similar_nid']
+      ? t('Very similar to !page. Compare them before changing either.', ['!page' => $title($row['similar_nid'])])
+      : t('Very similar to another page. The next scan will show which one.')];
+  }
+  elseif ($is_old) {
+    // A clean check does not clear an old page. A person decides to keep it.
+    $months = ['!count' => (int) round($row['age_months'])];
+    $result = ['outdated', 'review', $check
+      ? t('Not updated in !count months. The content check found nothing that needs attention.', $months)
+      : t('Not updated in !count months. Its content has not been checked.', $months)];
+  }
+  elseif ((int) $evidence['content_length'] < 300) {
+    $result = ['trivial', 'review', t('Very little text.')];
+  }
+  elseif ($check) {
+    $result = ['current', 'keep', t('The content check found nothing that needs attention.')];
+  }
+  else {
+    $result = ['review', 'review', t('The content has not been checked.')];
+  }
+
+  $weights = $evidence['weights'];
+  $priority = $similarity * $weights['similarity'] + $age * $weights['age'] + (float) $row['traffic_score'] * $weights['traffic'];
+  // Confirmed problems count for half of the priority once a page is checked.
+  if ($check) {
+    $severity = ['high' => 1.0, 'medium' => 0.6, 'low' => 0.2];
+    $worst = 0.0;
+    foreach ($issues as $issue) {
+      $worst = max($worst, $severity[$issue['severity']] ?? 0.0);
+    }
+    $priority = 0.5 * $worst + 0.5 * $priority;
+  }
+
+  return [
+    'rot_type' => $result[0],
+    'recommended_action' => $result[1],
+    'reason' => $result[2],
+    'composite_score' => round($priority, 4),
+  ];
+}
+
+/**
+ * Summarize content check issues, most severe first, as plain text.
+ */
+function ai_content_audit_issues_reason(array $issues) {
+  $order = ['high' => 0, 'medium' => 1, 'low' => 2];
+  usort($issues, function ($a, $b) use ($order) {
+    return ($order[$a['severity']] ?? 3) <=> ($order[$b['severity']] ?? 3);
+  });
+  $reason = '"' . truncate_utf8($issues[0]['quote'], 160, TRUE, TRUE) . '": ' . $issues[0]['explanation'];
+  if (count($issues) > 1) {
+    $reason .= ' ' . format_plural(count($issues) - 1, '1 more issue.', '@count more issues.');
+  }
+  return $reason;
+}
+
+/**
+ * Re-assess a page's newest score row after its evidence changes.
+ *
+ * The review decision and its date stay as they are.
+ */
+function ai_content_audit_reassess_node($nid) {
+  if (!db_field_exists('ai_content_audit_node_score', 'reason')) {
+    return;
+  }
+  $row = db_query(
+    'SELECT * FROM {ai_content_audit_node_score} WHERE nid = :nid ORDER BY sid DESC LIMIT 1',
+    [':nid' => (int) $nid]
+  )->fetchAssoc();
+  if (!$row) {
+    return;
+  }
+  $assessed = ai_content_audit_assess_scores($row['run_id'], [(int) $nid => $row]);
+  $fields = ['rot_type', 'recommended_action', 'reason', 'composite_score', 'similar_nid'];
+  db_update('ai_content_audit_node_score')
+    ->fields(array_intersect_key($assessed[(int) $nid], array_flip($fields)))
+    ->condition('sid', $row['sid'])
+    ->execute();
 }
 
 /**

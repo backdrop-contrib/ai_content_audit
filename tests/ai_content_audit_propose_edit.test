@@ -414,6 +414,92 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
   }
 
   /**
+   * Targeted edits keep the rest of the field, including unfiltered markup.
+   */
+  public function testProposeTargetedEdits() {
+    $body = '<p style="color:red">The gala will be held in May.</p><iframe src="https://example.com/v"></iframe>';
+    $fx = $this->createPostNode('Original title', $body);
+    $args = [
+      'acid' => $this->createCanonicalCandidate($fx['nid']), 'nid' => $fx['nid'], 'expected_vid' => $fx['vid'],
+      'proposed_edits' => [['find' => 'is not on the page', 'replace' => 'x']], 'reason' => 'The gala is over.',
+    ];
+    $result = ai_content_audit_execute_propose_edit($args);
+    $this->assertTrue(strpos($result['error'] ?? '', 'not in the field source') !== FALSE, 'An edit without a match is refused.');
+    $args['proposed_edits'] = [['find' => 'will be held in May', 'replace' => 'was planned for May 2019']];
+    $result = ai_content_audit_execute_propose_edit($args);
+    $this->assertTrue(empty($result['error']), 'The targeted edit was saved: ' . ($result['error'] ?? ''));
+    $draft = node_load($fx['nid'], $result['proposed_vid'], TRUE);
+    $this->assertIdentical($draft->body[LANGUAGE_NONE][0]['value'], str_replace('will be held in May', 'was planned for May 2019', $body), 'Only the passage changed.');
+    $this->assertIdentical(node_load($fx['nid'], NULL, TRUE)->body[LANGUAGE_NONE][0]['value'], $body, 'The published text is unchanged.');
+  }
+
+  /**
+   * Targeted edits find the paragraph that holds the passage.
+   */
+  public function testProposeTargetedParagraphEdit() {
+    $fx = $this->createHostNodeWithParagraph('The gala will be held in May.');
+    $result = ai_content_audit_execute_propose_edit([
+      'acid' => $this->createCanonicalCandidate($fx['nid']), 'nid' => $fx['nid'],
+      'proposed_edits' => [['find' => 'will be held', 'replace' => 'was planned']], 'reason' => 'The gala is over.',
+    ]);
+    $this->assertTrue(empty($result['error']), 'The paragraph edit was saved: ' . ($result['error'] ?? ''));
+    $state = json_decode(db_query('SELECT before_state FROM {ai_content_audit_candidate} WHERE nid = :n', [':n' => $fx['nid']])->fetchField(), TRUE);
+    $this->assertEqual('The gala was planned in May.', $this->loadParagraphText($state['paragraph_proposed_revision_id']));
+    $this->assertEqual('The gala will be held in May.', $this->loadParagraphText($state['paragraph_previous_revision_id']));
+  }
+
+  /**
+   * One draft can change several paragraphs, and rejecting it restores them.
+   */
+  public function testProposeEditsInSeveralParagraphs() {
+    $fx = $this->createHostNodeWithParagraph('The gala will be held in May.');
+    $acid = $this->createCanonicalCandidate($fx['nid']);
+    $items = [$fx['paragraph_item_id'], $fx['sibling_id']];
+    $live = function () use ($items) {
+      return db_query('SELECT item_id, revision_id, archived FROM {paragraphs_item} WHERE item_id IN (:ids) ORDER BY item_id', [':ids' => $items])->fetchAll(PDO::FETCH_ASSOC);
+    };
+    $before = $live();
+    $result = ai_content_audit_execute_propose_edit([
+      'acid' => $acid, 'nid' => $fx['nid'],
+      'proposed_edits' => [
+        ['find' => 'will be held', 'replace' => 'was planned'],
+        ['find' => 'Sibling paragraph', 'replace' => 'Second paragraph'],
+      ],
+      'reason' => 'Two fixes.',
+    ]);
+    $this->assertTrue(empty($result['error']), 'The draft was saved: ' . ($result['error'] ?? ''));
+    $this->assertIdentical($live(), $before, 'The live paragraphs are unchanged.');
+    $text = array_column(ai_content_audit_edit_targets(node_load($fx['nid'], $result['proposed_vid'], TRUE)), 'value');
+    $this->assertIdentical($text, ['The gala was planned in May.', 'Second paragraph text.'], 'The draft holds both changes.');
+
+    $this->backdropLogin($this->backdropCreateUser(['access content', 'administer ai content audit']));
+    $this->backdropGet('admin/config/ai/content-audit/proposed-edit/' . $acid . '/diff');
+    $this->assertResponse(200);
+    $this->assertText('Second', 'The diff page shows a change in the second paragraph.');
+
+    ai_content_audit_update_candidate_status([$acid], 'rejected');
+    $this->assertIdentical($live(), $before, 'Rejecting the draft leaves the live paragraphs unchanged.');
+  }
+
+  /**
+   * A draft title does not change the address of the published page.
+   */
+  public function testDraftTitleKeepsAlias() {
+    config_set('path.settings', 'node_post_pattern', 'posts/[node:title]');
+    $fx = $this->createPostNode('First title');
+    $alias = function () use ($fx) {
+      return db_query('SELECT alias FROM {url_alias} WHERE source = :s', [':s' => 'node/' . $fx['nid']])->fetchCol();
+    };
+    $this->assertIdentical($alias(), ['posts/first-title'], 'The page has an automatic alias.');
+    $result = ai_content_audit_execute_propose_edit([
+      'acid' => $this->createCanonicalCandidate($fx['nid']), 'nid' => $fx['nid'],
+      'proposed_title' => 'Second title', 'reason' => 'Unique title.',
+    ]);
+    $this->assertTrue(empty($result['error']), 'The draft was saved: ' . ($result['error'] ?? ''));
+    $this->assertIdentical($alias(), ['posts/first-title'], 'The draft did not change the alias.');
+  }
+
+  /**
    * Draft Workflow and the revision shown to the model are checked.
    */
   public function testProposalRequiresEligibleWorkflowAndCurrentSource() {

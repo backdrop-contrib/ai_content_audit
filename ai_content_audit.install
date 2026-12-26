@@ -235,6 +235,13 @@ function ai_content_audit_update_1009() {
 }
 
 /**
+ * Add the reason and the most similar page to per-node assessments.
+ */
+function ai_content_audit_update_1010() {
+  ai_content_audit_ensure_node_score_table();
+}
+
+/**
  * Create content audit storage tables.
  */
 function ai_content_audit_update_1000() {

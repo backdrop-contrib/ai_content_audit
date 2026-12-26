@@ -154,7 +154,7 @@ function ai_content_audit_process_batch($run_id, $batch_size = 50) {
 }
 
 /**
- * Finalize a run: build clusters from edges, score, rank, trigger lifecycle.
+ * Finalize a run: group exact duplicates, score, rank, request content checks.
  */
 function ai_content_audit_finalize_run($run_id) {
   // Atomically transition status so only the first caller runs finalization;
@@ -200,11 +200,7 @@ function ai_content_audit_finalize_run($run_id) {
       $duplicate_nids[(int) $nid] = TRUE;
     }
   }
-  $similarity_by_nid = ai_content_audit_get_node_similarity_scores(
-    $run_id,
-    array_keys($all_nodes),
-    array_keys($duplicate_nids)
-  );
+  $similarity = ai_content_audit_get_node_similarity_scores($run_id, array_keys($all_nodes));
   // Optional decision-model confirmation of near-duplicate pairs; reads this
   // run's edges, so it must run before they are deleted below.
   $merge_into = [];
@@ -216,15 +212,16 @@ function ai_content_audit_finalize_run($run_id) {
     $merge_into = ai_content_audit_confirm_near_duplicates($run_id, $all_nodes, array_keys($duplicate_nids));
   }
   ai_content_audit_ensure_node_score_table();
-  ai_content_audit_store_node_scores($run_id, $all_nodes, array_keys($duplicate_nids), $similarity_by_nid, $merge_into);
+  ai_content_audit_store_node_scores($run_id, $all_nodes, $similarity, $merge_into);
 
   ai_content_audit_score_traffic($run_id);
   ai_content_audit_rank_clusters($run_id);
 
-  // Trigger lifecycle analysis for every clustered node. The async jobs run
-  // after this request, so apply_lifecycle_signals is deferred to a later
-  // cron tick when rows will be in review_status = 'analyzed'.
-  _ai_content_audit_trigger_lifecycle($run_id);
+  // Queue a content check for pages that are new or changed since their last
+  // one. Each result updates its page's score when the check is saved.
+  if ($config->get('content_checks_enabled') && function_exists('ai_content_lifecycle_request_analysis')) {
+    ai_content_lifecycle_request_analysis(array_keys($all_nodes));
+  }
 
   // Submit LLM summary jobs via ai_async (one per cluster).
   $needs_llm = module_exists('ai') && ($config->get('llm_summaries_enabled') || $config->get('auto_draft_edits_enabled'));
@@ -362,41 +359,34 @@ function _ai_content_audit_search_edges($run_id, $nid, array $node, array $all_n
 }
 
 /**
- * Return the strongest similarity evidence for each scanned node.
+ * Return the closest page and its similarity score for each scanned node.
  *
- * Exact duplicate members are assigned a score of 1.0. Semantic edges are
- * used only as per-page evidence; they never create a transitive duplicate
- * cluster or choose a canonical page.
+ * Semantic edges are used only as per-page evidence; they never create a
+ * transitive duplicate cluster or choose a canonical page.
+ *
+ * @return array
+ *   Arrays with 'score' and 'nid', keyed by node ID. 'nid' is 0 when no
+ *   similar page was found.
  */
-function ai_content_audit_get_node_similarity_scores($run_id, array $nids, array $duplicate_nids = []) {
-  $scores = array_fill_keys(array_map('intval', $nids), 0.0);
+function ai_content_audit_get_node_similarity_scores($run_id, array $nids) {
+  $closest = array_fill_keys(array_map('intval', $nids), ['score' => 0.0, 'nid' => 0]);
+  if (!$closest || !db_table_exists('ai_content_audit_edge')) {
+    return $closest;
+  }
 
-  if (db_table_exists('ai_content_audit_edge') && !empty($nids)) {
-    $edges = db_query(
-      'SELECT nid_a, nid_b, score FROM {ai_content_audit_edge} WHERE run_id = :rid',
-      [':rid' => $run_id]
-    )->fetchAll(PDO::FETCH_ASSOC);
-    foreach ($edges as $edge) {
-      $a = (int) $edge['nid_a'];
-      $b = (int) $edge['nid_b'];
-      $score = (float) $edge['score'];
-      if (isset($scores[$a])) {
-        $scores[$a] = max($scores[$a], $score);
-      }
-      if (isset($scores[$b])) {
-        $scores[$b] = max($scores[$b], $score);
+  $edges = db_query(
+    'SELECT nid_a, nid_b, score FROM {ai_content_audit_edge} WHERE run_id = :rid',
+    [':rid' => $run_id]
+  );
+  foreach ($edges as $edge) {
+    $pair = [(int) $edge->nid_a, (int) $edge->nid_b];
+    foreach ([$pair, array_reverse($pair)] as [$nid, $other]) {
+      if (isset($closest[$nid]) && (float) $edge->score > $closest[$nid]['score']) {
+        $closest[$nid] = ['score' => (float) $edge->score, 'nid' => $other];
       }
     }
   }
-
-  foreach ($duplicate_nids as $nid) {
-    $nid = (int) $nid;
-    if (isset($scores[$nid])) {
-      $scores[$nid] = 1.0;
-    }
-  }
-
-  return $scores;
+  return $closest;
 }
 
 /**
@@ -462,37 +452,6 @@ function _ai_content_audit_clusters_from_edges($run_id) {
   }
 
   return $clusters;
-}
-
-// ---------------------------------------------------------------------------
-// Lifecycle triggering
-// ---------------------------------------------------------------------------
-
-/**
- * Queue every node in any cluster through ai_content_lifecycle.
- */
-function _ai_content_audit_trigger_lifecycle($run_id) {
-  if (!module_exists('ai_content_lifecycle')) {
-    return;
-  }
-  if (!function_exists('_ai_content_lifecycle_maybe_queue')) {
-    module_load_include('module', 'ai_content_lifecycle');
-  }
-  if (!function_exists('_ai_content_lifecycle_maybe_queue')) {
-    return;
-  }
-
-  $nids = db_query(
-    'SELECT DISTINCT nid FROM {ai_content_audit_candidate} WHERE run_id = :rid',
-    [':rid' => $run_id]
-  )->fetchCol();
-
-  foreach ($nids as $nid) {
-    $node = node_load((int) $nid);
-    if ($node) {
-      _ai_content_lifecycle_maybe_queue($node);
-    }
-  }
 }
 
 // ---------------------------------------------------------------------------

@@ -38,7 +38,7 @@ function ai_content_audit_normalize_text_for_compare($text) {
  * fields instead of the conventional node body field.
  */
 function ai_content_audit_get_node_audit_text($nid) {
-  static $cache = [];
+  $cache = &backdrop_static(__FUNCTION__, []);
 
   $nid = (int) $nid;
   if (isset($cache[$nid])) {
@@ -257,7 +257,7 @@ function ai_content_audit_pick_primary_edit_target($node, array $fields = [], ar
   }
 
   $node_field = ai_content_audit_pick_primary_edit_field($node, $fields);
-  if ($node_field) {
+  if ($node_field && (!$paragraph_targets || !ai_content_audit_field_is_hidden($node, $node_field))) {
     return [
       'target_type' => 'node_field',
       'field_name' => $node_field,
@@ -283,6 +283,267 @@ function ai_content_audit_pick_primary_edit_target($node, array $fields = [], ar
   });
 
   return reset($preferred);
+}
+
+/**
+ * Check whether a node field is hidden on the full page.
+ */
+function ai_content_audit_field_is_hidden($node, $field_name) {
+  $instance = field_info_instance('node', $field_name, $node->type);
+  return !$instance || field_get_display($instance, 'full', $node)['type'] === 'hidden';
+}
+
+/**
+ * List every text field an AI draft may edit on a node and its paragraphs.
+ *
+ * When paragraphs hold the page text, a hidden node field is listed only if it
+ * is a copy of a paragraph, so that both can change together.
+ *
+ * @return array
+ *   Targets in the shape of ai_content_audit_pick_primary_edit_target(), with
+ *   the primary target first.
+ */
+function ai_content_audit_edit_targets($node) {
+  $fields = ai_content_audit_collect_editable_text_fields($node);
+  $paragraphs = ai_content_audit_collect_paragraph_text_targets($node);
+  $primary = ai_content_audit_pick_primary_edit_target($node, $fields, $paragraphs);
+  $targets = $paragraphs;
+  $paragraph_text = array_map('ai_content_audit_normalize_text_for_compare', array_column($paragraphs, 'value'));
+  foreach ($fields as $field_name => $value) {
+    if (substr($field_name, -8) !== '__format' && substr($field_name, -9) !== '__summary') {
+      if ($paragraphs && ai_content_audit_field_is_hidden($node, $field_name)
+        && !in_array(ai_content_audit_normalize_text_for_compare($value), $paragraph_text, TRUE)) {
+        continue;
+      }
+      $targets[] = [
+        'target_type' => 'node_field',
+        'field_name' => $field_name,
+        'value' => $value,
+        'summary' => $fields[$field_name . '__summary'] ?? '',
+      ];
+    }
+  }
+  usort($targets, function ($a, $b) use ($primary) {
+    return ($b == $primary) <=> ($a == $primary);
+  });
+  return $targets;
+}
+
+/**
+ * Identify an edit target within its page.
+ */
+function ai_content_audit_target_key(array $target) {
+  return $target['target_type'] === 'paragraph_field' ? 'paragraph:' . $target['item_id'] : 'field:' . $target['field_name'];
+}
+
+/**
+ * Apply text replacements to whichever field of a page holds each passage.
+ *
+ * Fields with the same text are copies of each other, such as a hidden body
+ * kept beside its paragraph. They change together, or a reader could still see
+ * the old text.
+ *
+ * @param array $targets
+ *   Targets from ai_content_audit_edit_targets().
+ * @param array $edits
+ *   Arrays with 'find' and 'replace'.
+ * @param string $known_text
+ *   Text besides the page itself that may supply link addresses.
+ *
+ * @return array
+ *   - values: new field values keyed by target key, changed targets only.
+ *   - applied: the edits used.
+ *   - rejected: reasons keyed by the position of the edit in $edits.
+ */
+function ai_content_audit_apply_page_edits(array $targets, array $edits, $known_text = '') {
+  $groups = [];
+  foreach ($targets as $target) {
+    $text = ai_content_audit_normalize_text_for_compare($target['value']);
+    $groups[$text][ai_content_audit_target_key($target)] = $target['value'];
+    $known_text .= "\n" . $target['value'];
+  }
+  $groups = array_values($groups);
+
+  $assigned = [];
+  $rejected = [];
+  foreach ($edits as $key => $edit) {
+    $find = is_array($edit) && is_string($edit['find'] ?? NULL) ? $edit['find'] : '';
+    $matches = array_keys(array_filter($groups, function ($values) use ($find) {
+      foreach ($values as $value) {
+        if ($find !== '' && strpos($value, $find) !== FALSE) {
+          return TRUE;
+        }
+      }
+      return FALSE;
+    }));
+    if (count($matches) > 1) {
+      $rejected[$key] = 'The "find" passage appears in more than one field. Include more of the surrounding text.';
+    }
+    elseif (!$matches) {
+      $rejected[$key] = 'The "find" passage is not in the field source.';
+    }
+    else {
+      $assigned[$matches[0]][$key] = $edit;
+    }
+  }
+
+  $values = [];
+  $applied = [];
+  foreach ($assigned as $group => $group_edits) {
+    // An edit must work in every copy, or the copies would no longer match.
+    foreach ($groups[$group] as $value) {
+      $refused = ai_content_audit_apply_text_edits($value, $group_edits, $known_text)['rejected'];
+      $rejected += $refused;
+      $group_edits = array_diff_key($group_edits, $refused);
+    }
+    if ($group_edits) {
+      foreach ($groups[$group] as $target_key => $value) {
+        $values[$target_key] = ai_content_audit_apply_text_edits($value, $group_edits, $known_text)['value'];
+      }
+      $applied += $group_edits;
+    }
+  }
+  ksort($applied);
+  return ['values' => $values, 'applied' => array_values($applied), 'rejected' => $rejected];
+}
+
+/**
+ * Apply exact text replacements to a raw field value.
+ *
+ * Everything outside the replaced passages stays byte for byte the same. An
+ * edit is rejected when its passage is missing, repeated, or overlaps another
+ * edit, or when its markup is not safe.
+ *
+ * @param string $source
+ *   The raw field value.
+ * @param array $edits
+ *   Arrays with 'find' and 'replace'.
+ * @param string $known_text
+ *   Other text that may supply link addresses.
+ *
+ * @return array
+ *   - value: the new field value.
+ *   - applied: the edits used.
+ *   - rejected: reasons keyed by the position of the edit in $edits.
+ */
+function ai_content_audit_apply_text_edits($source, array $edits, $known_text = '') {
+  $source = (string) $source;
+  $accepted = [];
+  $rejected = [];
+  foreach ($edits as $key => $edit) {
+    $find = is_array($edit) && is_string($edit['find'] ?? NULL) ? $edit['find'] : '';
+    $replace = is_array($edit) && is_string($edit['replace'] ?? NULL) ? $edit['replace'] : NULL;
+    if (trim($find) === '' || $replace === NULL || $find === $replace) {
+      $rejected[$key] = 'The edit needs a "find" passage and a different "replace" text.';
+      continue;
+    }
+    $start = strpos($source, $find);
+    if ($start === FALSE) {
+      $rejected[$key] = 'The "find" passage is not in the field source.';
+      continue;
+    }
+    if (strpos($source, $find, $start + 1) !== FALSE) {
+      $rejected[$key] = 'The "find" passage appears more than once. Include more of the surrounding text.';
+      continue;
+    }
+    if ($error = ai_content_audit_edit_markup_error(substr($source, 0, $start), $find, $replace, $source . "\n" . $known_text)) {
+      $rejected[$key] = $error;
+      continue;
+    }
+    $end = $start + strlen($find);
+    foreach ($accepted as $other) {
+      if ($start < $other['end'] && $other['start'] < $end) {
+        $rejected[$key] = 'The edit overlaps another edit.';
+        continue 2;
+      }
+    }
+    $accepted[] = ['start' => $start, 'end' => $end, 'edit' => $edit];
+  }
+
+  // Work from the end so that earlier offsets stay valid.
+  usort($accepted, function ($a, $b) {
+    return $b['start'] <=> $a['start'];
+  });
+  $value = $source;
+  foreach ($accepted as $item) {
+    $value = substr_replace($value, $item['edit']['replace'], $item['start'], $item['end'] - $item['start']);
+  }
+  return [
+    'value' => $value,
+    'applied' => array_reverse(array_column($accepted, 'edit')),
+    'rejected' => $rejected,
+  ];
+}
+
+/**
+ * Explain why a replacement's markup is not safe, or return ''.
+ *
+ * Text and formatting may change. The replacement must not break the markup
+ * around it, drop images or embeds, add markup that Backdrop would filter out,
+ * or use an address that is not in $known_text.
+ */
+function ai_content_audit_edit_markup_error($before, $find, $replace, $known_text) {
+  $open = strrpos($before, '<');
+  $close = strrpos($before, '>');
+  if ($open !== FALSE && ($close === FALSE || $close < $open)) {
+    return 'The passage starts inside an HTML tag.';
+  }
+
+  $pattern = '/<[^<>]*>/';
+  $tags = [];
+  foreach (['find' => $find, 'replace' => $replace] as $name => $text) {
+    if (strpbrk(preg_replace($pattern, '', $text), '<>') !== FALSE) {
+      return 'The edit contains an incomplete HTML tag.';
+    }
+    preg_match_all($pattern, $text, $matches);
+    $tags[$name] = $matches[0];
+  }
+  if ($tags['find'] === $tags['replace']) {
+    return '';
+  }
+
+  foreach ($tags as $list) {
+    $stack = [];
+    foreach ($list as $tag) {
+      if (!preg_match('/^<(\/?)([a-z][a-z0-9]*)\b/i', $tag, $match)) {
+        return 'The edit contains markup that cannot be changed.';
+      }
+      $name = strtolower($match[2]);
+      if (in_array($name, ['br', 'hr', 'wbr', 'img'], TRUE)) {
+        continue;
+      }
+      if ($match[1] === '') {
+        $stack[] = $name;
+      }
+      elseif (array_pop($stack) !== $name) {
+        return 'The edit would leave an HTML tag open or closed twice.';
+      }
+    }
+    if ($stack) {
+      return 'The edit would leave an HTML tag open or closed twice.';
+    }
+  }
+
+  foreach (array_diff($tags['find'], $tags['replace']) as $tag) {
+    if (preg_match('/\b(src|data-[a-z-]+)\s*=/i', $tag)) {
+      return 'The edit would remove or change an image or embed.';
+    }
+  }
+  $known_text = html_entity_decode($known_text, ENT_QUOTES, 'UTF-8');
+  foreach (array_diff($tags['replace'], $tags['find']) as $tag) {
+    if (filter_xss_admin($tag) !== $tag) {
+      return 'The edit would add markup that is not allowed.';
+    }
+    if (preg_match_all('/\b(?:href|src)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))/i', $tag, $matches, PREG_SET_ORDER)) {
+      foreach ($matches as $match) {
+        $address = html_entity_decode(end($match), ENT_QUOTES, 'UTF-8');
+        if ($address === '' || strpos($known_text, $address) === FALSE) {
+          return 'The edit would add a link address that is not on the page or in the request.';
+        }
+      }
+    }
+  }
+  return '';
 }
 
 /**

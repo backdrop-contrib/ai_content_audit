@@ -58,19 +58,223 @@ class AIContentAuditScannerTestCase extends BackdropWebTestCase {
     $this->assertIdentical($run['status'], 'complete');
     $this->assertIdentical((int) $run['cluster_count'], 1);
     $this->assertIdentical((int) $run['processed_nodes'], 4);
-    $scored = db_query('SELECT nid, rot_type, recommended_action FROM {ai_content_audit_node_score} WHERE run_id = :id ORDER BY nid', [':id' => $run_id])->fetchAllAssoc('nid');
+    $scored = db_query('SELECT nid, rot_type, recommended_action, similar_nid, reason FROM {ai_content_audit_node_score} WHERE run_id = :id ORDER BY nid', [':id' => $run_id])->fetchAllAssoc('nid');
     $this->assertIdentical(array_map('intval', array_keys($scored)), [(int) $first->nid, (int) $second->nid, (int) $short->nid, (int) $old->nid]);
     $this->assertIdentical($scored[$first->nid]->rot_type, 'redundant');
     $this->assertIdentical($scored[$short->nid]->rot_type, 'trivial');
     $this->assertIdentical($scored[$old->nid]->rot_type, 'outdated');
-    $this->assertIdentical($scored[$old->nid]->recommended_action, 'refresh', 'Missing traffic data is insufficient for a retire recommendation.');
+    $this->assertIdentical($scored[$old->nid]->recommended_action, 'review', 'Age alone leads to a review, not a refresh or retire.');
+    $actions = [$scored[$first->nid]->recommended_action, $scored[$second->nid]->recommended_action];
+    sort($actions);
+    $this->assertIdentical($actions, ['keep', 'prune'], 'One copy of an exact duplicate set is kept.');
+    $pruned = $scored[$first->nid]->recommended_action === 'prune' ? $first->nid : $second->nid;
+    $kept = $pruned === $first->nid ? $second->nid : $first->nid;
+    $this->assertEqual($scored[$pruned]->similar_nid, $kept, 'The copy names the page to keep.');
+    foreach ($scored as $row) {
+      $this->assertTrue($row->reason !== '' && $row->reason !== NULL, 'Every assessment has a reason.');
+    }
+
+    // Decisions last until the page changes.
+    db_update('ai_content_audit_node_score')->fields(['review_state' => 'dismissed', 'updated' => REQUEST_TIME])
+      ->condition('run_id', $run_id)->condition('nid', [$short->nid, $old->nid], 'IN')->execute();
+    db_update('node')->fields(['changed' => REQUEST_TIME + 60])->condition('nid', $short->nid)->execute();
+    db_update('ai_content_audit_node_score')->fields(['review_state' => 'actioned'])
+      ->condition('run_id', $run_id)->condition('nid', $first->nid)->execute();
 
     db_insert('ai_content_audit_traffic')->fields(['path' => '/node/' . $old->nid, 'pageviews' => 0])->execute();
     $second_run = ai_content_audit_start_run();
     ai_content_audit_process_batch($second_run, 10);
     $action = db_query('SELECT recommended_action FROM {ai_content_audit_node_score} WHERE run_id = :id AND nid = :nid', [':id' => $second_run, ':nid' => $old->nid])->fetchField();
     $this->assertIdentical($action, 'retire', 'A matching zero-traffic record supports a retire recommendation for an old page.');
+    $states = db_query('SELECT nid, review_state FROM {ai_content_audit_node_score} WHERE run_id = :id', [':id' => $second_run])->fetchAllKeyed();
+    $this->assertIdentical($states[$old->nid], 'dismissed', 'An ignored page stays ignored in the next scan.');
+    $this->assertIdentical($states[$short->nid], 'pending', 'An ignored page returns to review after it changes.');
+    $this->assertIdentical($states[$first->nid], 'pending', 'An actioned page without an open queue item returns to review.');
     $this->assertFalse(ai_content_audit_process_batch($run_id, 1)['finalized']);
+  }
+
+  /**
+   * Edit prompts must contain the whole field, because a draft replaces it.
+   */
+  public function testEditPromptsKeepFullSource() {
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.llm');
+    $source = str_repeat('Long page text. ', 600) . 'FINAL-SENTENCE';
+    $content = [
+      'title' => 'Long page',
+      'edit_url' => 'node/1/edit',
+      'primary_edit_field' => 'body',
+      'primary_edit_target' => ['value' => $source, 'summary' => ''],
+    ];
+    $node = new Node(['type' => 'page', 'title' => 'Long page', 'created' => REQUEST_TIME]);
+    $prompt = ai_content_audit_build_node_edit_prompt($node, $source, 'Make this title unique.', ['Other pages' => 'OTHER-PAGE']);
+    $this->assertTrue(strpos($prompt, $source) !== FALSE, 'The page prompt contains the full source.');
+    $this->assertTrue(strpos($prompt, 'Make this title unique.') !== FALSE && strpos($prompt, 'OTHER-PAGE') !== FALSE, 'The page prompt contains the request and the context.');
+
+    $cluster = ['topic_label' => 'Topic', 'recommended_action' => 'merge', 'llm_summary' => ''];
+    $prompt = ai_content_audit_build_edit_prompt($cluster, [], $content, []);
+    $this->assertTrue(strpos($prompt, $source) !== FALSE, 'The cluster prompt contains the full canonical source.');
+  }
+
+  /**
+   * Each kind of evidence leads to its own recommendation.
+   */
+  public function testAssessPage() {
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scoring');
+    $row = [
+      'nid' => 1, 'similarity_score' => 0.0, 'similar_nid' => 0, 'merge_into_nid' => 0,
+      'age_months' => 45, 'node_age_months' => 150, 'age_score' => 1.0, 'traffic_score' => 0.0,
+    ];
+    $evidence = [
+      'canonical_nid' => 0, 'check' => NULL, 'traffic_known' => FALSE,
+      'content_length' => 1200, 'titles' => [2 => 'Other page'],
+      'weights' => ['similarity' => 0.5, 'age' => 0.3, 'traffic' => 0.2],
+    ];
+    $issue = ['severity' => 'high', 'quote' => 'will be held', 'explanation' => 'The event is over.'];
+    $clean = ['issues' => [], 'open' => FALSE];
+    $flagged = ['issues' => [['severity' => 'low', 'quote' => 'teh', 'explanation' => 'Typo.'] + $issue, $issue], 'open' => TRUE];
+
+    $cases = [
+      'old, not checked' => [[], [], 'review'],
+      'old, checked, clean' => [[], ['check' => $clean], 'review'],
+      'recent, checked, clean' => [['age_score' => 0.0], ['check' => $clean], 'keep'],
+      'open problems' => [[], ['check' => $flagged], 'refresh'],
+      'problems closed by an editor' => [['age_score' => 0.0], ['check' => ['open' => FALSE] + $flagged], 'keep'],
+      'old and unvisited' => [[], ['traffic_known' => TRUE], 'retire'],
+      'old and visited' => [['traffic_score' => 0.1], ['traffic_known' => TRUE], 'review'],
+      'copy' => [[], ['canonical_nid' => 2], 'prune'],
+      'kept copy' => [[], ['canonical_nid' => 1], 'keep'],
+      'confirmed merge' => [['merge_into_nid' => 2, 'similarity_score' => 0.9], [], 'merge'],
+      'similar page' => [['similar_nid' => 2, 'similarity_score' => 0.9], ['check' => $clean], 'review'],
+      'short page' => [['age_score' => 0.0], ['content_length' => 100], 'review'],
+    ];
+    $results = [];
+    foreach ($cases as $name => $case) {
+      $results[$name] = ai_content_audit_assess_page($case[0] + $row, $case[1] + $evidence);
+      $this->assertIdentical($results[$name]['recommended_action'], $case[2], $name);
+    }
+    $this->assertIdentical($results['open problems']['reason'], '"will be held": The event is over. 1 more issue.', 'The reason quotes the most severe problem.');
+    $this->assertTrue(strpos($results['similar page']['reason'], '"Other page" (#2)') !== FALSE, 'The reason names the similar page.');
+    $this->assertTrue($results['open problems']['composite_score'] > $results['old, not checked']['composite_score'], 'A confirmed problem ranks above age.');
+    $this->assertTrue($results['old, checked, clean']['composite_score'] < $results['old, not checked']['composite_score'], 'A clean check lowers the priority.');
+  }
+
+  /**
+   * Targeted edits change the named passages and nothing else.
+   */
+  public function testApplyTextEdits() {
+    $source = '<p style="color:red">The gala will be held in May. <a href="/gala">Details</a></p>' . "\n"
+      . '<iframe src="https://example.com/v"></iframe><p>Old. Old.</p><p><strong>Remove me.</strong></p>';
+    $result = ai_content_audit_apply_text_edits($source, [
+      ['find' => 'gala will be held in May. <a href="/gala">Details</a>', 'replace' => 'gala was planned for May 2019. <a href="/gala">Details</a>'],
+      ['find' => '<strong>Remove me.</strong>', 'replace' => ''],
+    ]);
+    $this->assertIdentical($result['rejected'], []);
+    $this->assertIdentical($result['value'], '<p style="color:red">The gala was planned for May 2019. <a href="/gala">Details</a></p>' . "\n"
+      . '<iframe src="https://example.com/v"></iframe><p>Old. Old.</p><p></p>', 'Existing styles, links and embeds are unchanged.');
+
+    $refused = [
+      'missing passage' => ['Not here', 'x'],
+      'repeated passage' => ['Old.', 'New.'],
+      'changed link' => ['<a href="/gala">Details</a>', '<a href="https://evil.example">Details</a>'],
+      'new link address' => ['will be held', '<a href="https://evil.example">was held</a>'],
+      'unsafe markup' => ['will be held', '<script>alert(1)</script>'],
+      'unsafe attribute' => ['will be held', '<b onclick="x()">was held</b>'],
+      'dropped embed' => ['<iframe src="https://example.com/v"></iframe>', ''],
+      'unclosed new markup' => ['will be held', '<img src=x onerror=alert(1) '],
+      'inside a tag' => ['color:red', 'color:blue'],
+      'unbalanced removal' => ['Remove me.</strong>', ''],
+      'no change' => ['will be held', 'will be held'],
+      'empty passage' => ['', 'x'],
+    ];
+    foreach ($refused as $name => $edit) {
+      $result = ai_content_audit_apply_text_edits($source, [['find' => $edit[0], 'replace' => $edit[1]]]);
+      $this->assertIdentical([$result['value'], count($result['rejected'])], [$source, 1], 'Refused: ' . $name);
+    }
+    foreach ([['<a href="/gala">Details</a>', 'Details'], ['will be held', '<b>was</b> held'], ['will be held', '<a href="/gala">was held</a>']] as $edit) {
+      $result = ai_content_audit_apply_text_edits($source, [['find' => $edit[0], 'replace' => $edit[1]]]);
+      $this->assertIdentical($result['value'], str_replace($edit[0], $edit[1], $source), 'Formatting and links can change.');
+    }
+    $edit = ['find' => 'will be held', 'replace' => '<a href="https://new.example/a">was held</a>'];
+    $this->assertIdentical(count(ai_content_audit_apply_text_edits($source, [$edit], 'Link to https://new.example/a')['applied']), 1, 'A link address from the request is allowed.');
+
+    // Copies of the same text change together; other fields are matched alone.
+    $targets = [
+      ['target_type' => 'paragraph_field', 'item_id' => 7, 'field_name' => 'text', 'value' => '<p>The gala is soon.</p>'],
+      ['target_type' => 'node_field', 'field_name' => 'body', 'value' => "<p>The gala is soon.</p>\n"],
+      ['target_type' => 'paragraph_field', 'item_id' => 8, 'field_name' => 'text', 'value' => '<p>Tickets for the gala.</p>'],
+    ];
+    $result = ai_content_audit_apply_page_edits($targets, [
+      ['find' => 'is soon', 'replace' => 'was in 2019'],
+      ['find' => 'Tickets for', 'replace' => 'Guests at'],
+      ['find' => 'gala', 'replace' => 'ball'],
+    ]);
+    $this->assertIdentical($result['values'], [
+      'paragraph:7' => '<p>The gala was in 2019.</p>',
+      'field:body' => "<p>The gala was in 2019.</p>\n",
+      'paragraph:8' => '<p>Guests at the gala.</p>',
+    ], 'Each edit reaches the field that holds it, and its copies.');
+    $this->assertIdentical(array_keys($result['rejected']), [2], 'A passage found in two different fields is refused.');
+
+    $result = ai_content_audit_apply_text_edits($source, [
+      ['find' => 'will be held in May', 'replace' => 'was planned for May'],
+      ['find' => 'held in May', 'replace' => 'held in June'],
+    ]);
+    $this->assertIdentical(array_keys($result['rejected']), [1], 'An overlapping edit is refused.');
+  }
+
+  /**
+   * A saved content check updates the page's finding and the reports.
+   */
+  public function testContentCheckUpdatesFinding() {
+    module_enable(['ai_content_lifecycle']);
+    $this->resetAll();
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scanner');
+    $this->backdropCreateContentType(['type' => 'audit_page', 'name' => 'Audit page']);
+    config('ai_content_audit.settings')
+      ->set('bundle_filter_mode', 'include')
+      ->set('excluded_bundles', ['audit_page' => 'audit_page'])
+      ->save();
+    config('ai_content_lifecycle.settings')->set('enabled_types', ['audit_page' => 'audit_page'])->save();
+    $node = $this->backdropCreateNode([
+      'type' => 'audit_page',
+      'title' => 'Checked page',
+      'status' => 1,
+      'body' => [LANGUAGE_NONE => [['value' => str_repeat('Enough text to read. ', 30), 'format' => 'plain_text']]],
+    ]);
+
+    $queue = BackdropQueue::get('ai_content_lifecycle_analysis');
+    ai_content_audit_process_batch(ai_content_audit_start_run(), 10);
+    $this->assertEqual($queue->numberOfItems(), 0, 'Content checks are off by default.');
+    config_set('ai_content_audit.settings', 'content_checks_enabled', 1);
+    $run_id = ai_content_audit_start_run();
+    ai_content_audit_process_batch($run_id, 10);
+    $this->assertEqual($queue->numberOfItems(), 1, 'The scan requests a check for a page without one.');
+
+    $lifecycle = entity_create('content_lifecycle', []);
+    $lifecycle->setReferencedEntity($node);
+    $lifecycle->issues = json_encode([['severity' => 'high', 'quote' => 'Call <b>us</b>', 'explanation' => 'The office closed.']]);
+    $lifecycle->review_status = 'analyzed';
+    $lifecycle->analyzed = REQUEST_TIME;
+    $lifecycle->save();
+    $load = function () use ($run_id) {
+      return db_query('SELECT * FROM {ai_content_audit_node_score} WHERE run_id = :id', [':id' => $run_id])->fetchObject();
+    };
+    $score = $load();
+    $this->assertIdentical($score->recommended_action, 'refresh', 'A reported problem recommends a refresh.');
+    $this->assertTrue(strpos($score->reason, 'The office closed.') !== FALSE, 'The reason names the problem.');
+
+    $this->backdropLogin($this->backdropCreateUser(['access content', 'administer ai content audit']));
+    foreach (['', '/rot', '/rot/' . $score->sid] as $path) {
+      $this->backdropGet('admin/config/ai/content-audit' . $path);
+      $this->assertResponse(200);
+      $this->assertRaw('Call &lt;b&gt;us&lt;/b&gt;', 'The report shows the escaped problem.');
+    }
+    $this->backdropGet('admin/config/ai/content-audit/settings');
+    $this->assertFieldByName('content_checks_enabled');
+
+    $lifecycle->review_status = 'ok';
+    $lifecycle->save();
+    $this->assertIdentical($load()->recommended_action, 'keep', 'Closing the problem updates the finding.');
   }
 
 }

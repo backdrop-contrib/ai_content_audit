@@ -182,6 +182,8 @@ function ai_content_audit_node_score_schema() {
       'rot_type' => ['type' => 'varchar', 'length' => 32, 'not null' => TRUE, 'default' => 'review'],
       'recommended_action' => ['type' => 'varchar', 'length' => 32, 'not null' => TRUE, 'default' => 'review'],
       'merge_into_nid' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE, 'default' => 0, 'description' => 'Page a decision model confirmed this near-duplicate can merge into, or 0.'],
+      'similar_nid' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE, 'default' => 0, 'description' => 'The most similar page, or 0.'],
+      'reason' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE, 'description' => 'Why the page received its recommendation.'],
       'review_state' => ['type' => 'varchar', 'length' => 16, 'not null' => TRUE, 'default' => 'pending'],
       'created' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
       'updated' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
@@ -206,9 +208,13 @@ function ai_content_audit_ensure_node_score_table() {
   if (!db_table_exists('ai_content_audit_node_score')) {
     db_create_table('ai_content_audit_node_score', ai_content_audit_node_score_schema());
   }
-  elseif (!db_field_exists('ai_content_audit_node_score', 'merge_into_nid')) {
+  else {
     $schema = ai_content_audit_node_score_schema();
-    db_add_field('ai_content_audit_node_score', 'merge_into_nid', $schema['fields']['merge_into_nid']);
+    foreach (['merge_into_nid', 'similar_nid', 'reason'] as $field) {
+      if (!db_field_exists('ai_content_audit_node_score', $field)) {
+        db_add_field('ai_content_audit_node_score', $field, $schema['fields'][$field]);
+      }
+    }
   }
 }
 
@@ -250,29 +256,32 @@ function ai_content_audit_cron() {
     '@total' => $result['total'],
     '@fin'   => $result['finalized'] ? ' Finalized.' : '',
   ]);
+}
 
-  // Apply lifecycle signals to the most recently completed run. This runs on
-  // every cron tick so that signals are folded in once async lifecycle jobs
-  // (queued during finalize_run) have written their review_status = 'analyzed'
-  // rows — which happens after finalization, not during it.
-  if (module_exists('ai_content_lifecycle')) {
-    $recent_run = db_query(
-      "SELECT run_id FROM {ai_content_audit_run} WHERE status = 'complete' ORDER BY finished DESC LIMIT 1"
-    )->fetchField();
-    if ($recent_run) {
-      module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scoring');
-      $upgraded = ai_content_audit_apply_lifecycle_signals($recent_run);
+/**
+ * Return current content checks from AI Content Lifecycle, keyed by nid.
+ *
+ * Pages without a check since their last change are left out.
+ */
+function ai_content_audit_lifecycle_results(array $nids) {
+  return function_exists('ai_content_lifecycle_current_results') ? ai_content_lifecycle_current_results($nids) : [];
+}
 
-      // When clusters were upgraded (review → refresh), run auto-draft again
-      // so newly eligible clusters get proposals. auto_draft_cluster_edit()
-      // already skips clusters that already have an edit_proposed candidate,
-      // so this re-run is idempotent.
-      if ($upgraded > 0 && module_exists('ai') && $config->get('auto_draft_edits_enabled')) {
-        module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.llm');
-        ai_content_audit_auto_draft_cluster_edits($recent_run);
-      }
-    }
+/**
+ * Implements hook_content_lifecycle_insert().
+ */
+function ai_content_audit_content_lifecycle_insert($lifecycle) {
+  if ($lifecycle->entity_type === 'node') {
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scoring');
+    ai_content_audit_reassess_node($lifecycle->entity_id);
   }
+}
+
+/**
+ * Implements hook_content_lifecycle_update().
+ */
+function ai_content_audit_content_lifecycle_update($lifecycle) {
+  ai_content_audit_content_lifecycle_insert($lifecycle);
 }
 
 /**
@@ -391,7 +400,7 @@ function ai_content_audit_queue_rot_candidate(array $score, $task_type = 'edit_q
   $status = in_array($task_type, ['retire', 'prune', 'merge'], TRUE) ? 'pending' : 'edit_queued';
   $existing = db_query(
     "SELECT acid, task_type, status FROM {ai_content_audit_candidate}
-      WHERE run_id = :run_id AND nid = :nid
+      WHERE (run_id = :run_id OR cluster_id = 0) AND nid = :nid
         AND status NOT IN (:statuses)
       ORDER BY acid DESC LIMIT 1",
     [
@@ -469,6 +478,11 @@ function ai_content_audit_set_canonical($cluster_id, $acid) {
     ->fields(['canonical_nid' => (int) $candidate['nid'], 'updated' => REQUEST_TIME])
     ->condition('cid', $cluster_id)
     ->execute();
+
+  module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scoring');
+  foreach (ai_content_audit_load_candidates($cluster_id) as $member) {
+    ai_content_audit_reassess_node($member['nid']);
+  }
 
   return TRUE;
 }

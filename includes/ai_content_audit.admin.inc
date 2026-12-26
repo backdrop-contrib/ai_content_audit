@@ -88,6 +88,7 @@ function ai_content_audit_dashboard_form($form, &$form_state) {
       [l(t('Outdated'), 'admin/config/ai/content-audit/rot', ['query' => ['rot' => 'outdated']]), isset($rot_counts['outdated']) ? $rot_counts['outdated'] : 0],
       [l(t('Trivial'), 'admin/config/ai/content-audit/rot', ['query' => ['rot' => 'trivial']]), isset($rot_counts['trivial']) ? $rot_counts['trivial'] : 0],
       [l(t('Review'), 'admin/config/ai/content-audit/rot', ['query' => ['rot' => 'review']]), isset($rot_counts['review']) ? $rot_counts['review'] : 0],
+      [l(t('Current'), 'admin/config/ai/content-audit/rot', ['query' => ['rot' => 'current']]), isset($rot_counts['current']) ? $rot_counts['current'] : 0],
     ],
     '#empty' => t('No ROT scores yet. Run a scan.'),
   ];
@@ -133,10 +134,10 @@ function ai_content_audit_dashboard_form($form, &$form_state) {
   $top_rot = $latest_cluster_run && db_table_exists('ai_content_audit_node_score')
     ? db_query(
       'SELECT * FROM {ai_content_audit_node_score}
-        WHERE run_id = :run_id
+        WHERE run_id = :run_id AND review_state = :pending AND recommended_action <> :keep
         ORDER BY composite_score DESC, age_score DESC, nid ASC
         LIMIT 10',
-      [':run_id' => $latest_cluster_run]
+      [':run_id' => $latest_cluster_run, ':pending' => 'pending', ':keep' => 'keep']
     )->fetchAll(PDO::FETCH_ASSOC)
     : [];
   $rows = [];
@@ -146,13 +147,14 @@ function ai_content_audit_dashboard_form($form, &$form_state) {
       check_plain($score['rot_type']),
       round($score['composite_score'], 3),
       check_plain($score['recommended_action']),
+      check_plain((string) ($score['reason'] ?? '')),
     ];
   }
 
   $form['top_clusters'] = [
     '#theme' => 'table',
     '#caption' => t('Top ROT pages by priority'),
-    '#header' => [t('Page'), t('ROT'), t('Priority'), t('Recommendation')],
+    '#header' => [t('Page'), t('ROT'), t('Priority'), t('Recommendation'), t('Reason')],
     '#rows' => $rows,
     '#empty' => t('No ROT scores yet.'),
   ];
@@ -166,10 +168,11 @@ function ai_content_audit_dashboard_form($form, &$form_state) {
 function ai_content_audit_rot_guide_markup() {
   $definitions = [
     [t('Redundant'), t('High-similarity pages that may cover the same content. Semantic matches stay review-only; exact matches appear in Duplicates.')],
-    [t('Redundant + Outdated'), t('High-similarity pages where the content is also stale according to the configured staleness curve.')],
-    [t('Outdated'), t('Content whose last update is old enough to need a freshness review, without enough similarity evidence to call it redundant.')],
+    [t('Redundant + Outdated'), t('High-similarity pages that also have not been updated for a long time.')],
+    [t('Outdated'), t('A content check found text that would mislead a reader, or the page is old. Only a problem found by a check recommends a refresh.')],
     [t('Trivial'), t('Short, low-substance content that is not sufficiently similar to another page.')],
-    [t('Review'), t('No decisive ROT signal. An editor should inspect the page and decide whether to keep, refresh, merge, or retire it.')],
+    [t('Review'), t('No decisive ROT signal, and the content has not been checked.')],
+    [t('Current'), t('Updated recently, and a content check found nothing that needs attention.')],
   ];
   $items = '';
   foreach ($definitions as $definition) {
@@ -181,7 +184,7 @@ function ai_content_audit_rot_guide_markup() {
     . '<dl>' . $items . '</dl>'
     . '<p><strong>' . t('Node age') . ':</strong> ' . t('Time since the node was created, shown in months.') . '<br>'
     . '<strong>' . t('Last updated') . ':</strong> ' . t('Time since the node was last changed, shown in months.') . '<br>'
-    . '<strong>' . t('Staleness') . ':</strong> ' . t('A normalized 0–1 urgency score used by classification and priority; it is not the page age itself.') . '<br>'
+    . '<strong>' . t('Staleness') . ':</strong> ' . t('A normalized 0–1 score based on the last update. It affects the order of the list, not whether a page needs a refresh.') . '<br>'
     . '<strong>' . t('Similarity') . ':</strong> ' . t('The strongest available content match from the configured search index.') . '</p>'
     . '<p><strong>' . t('Retire recommendation') . ':</strong> ' . t('Created at least 10 years ago, fully stale, very low traffic, and not flagged as a duplicate. Retirement always requires administrator approval.') . '</p>'
     . '</details>';
@@ -379,6 +382,7 @@ function ai_content_audit_rot_scores_form($form, &$form_state) {
       'outdated' => t('Outdated'),
       'trivial' => t('Trivial'),
       'review' => t('Review'),
+      'current' => t('Current'),
     ],
     '#default_value' => $rot_filter,
     '#attributes' => ['onchange' => 'this.form.submit()'],
@@ -398,6 +402,7 @@ function ai_content_audit_rot_scores_form($form, &$form_state) {
       'prune' => t('Prune'),
       'merge' => t('Merge'),
       'review' => t('Review'),
+      'keep' => t('Keep'),
     ],
     '#default_value' => $recommendation_filter,
     '#attributes' => ['onchange' => 'this.form.submit()'],
@@ -432,6 +437,7 @@ function ai_content_audit_rot_scores_form($form, &$form_state) {
     ['data' => t('Traffic'), 'field' => 's.traffic_score'],
     ['data' => t('Priority'), 'field' => 's.composite_score'],
     ['data' => t('Recommendation'), 'field' => 's.recommended_action'],
+    ['data' => t('Reason')],
     ['data' => t('Status'), 'field' => 's.review_state'],
   ];
   $rows = [];
@@ -453,13 +459,16 @@ function ai_content_audit_rot_scores_form($form, &$form_state) {
         l(check_plain($score->title) . ' #' . (int) $score->nid, 'admin/config/ai/content-audit/rot/' . (int) $score->sid),
         check_plain($score->bundle),
         check_plain($score->rot_type),
-        round($score->similarity_score, 3),
+        empty($score->similar_nid)
+          ? round($score->similarity_score, 3)
+          : l(round($score->similarity_score, 3), 'node/' . (int) $score->similar_nid, ['attributes' => ['target' => '_blank', 'title' => t('View the most similar page')]]),
         round($score->node_age_months, 1),
         round($score->age_months, 1),
         round($score->age_score, 3),
         round($score->traffic_score, 3),
         round($score->composite_score, 3),
         check_plain($score->recommended_action),
+        check_plain((string) ($score->reason ?? '')),
         check_plain($score->review_state),
       ];
     }
@@ -501,6 +510,13 @@ function ai_content_audit_rot_detail_form($form, &$form_state, $sid) {
       . ($target_title !== FALSE ? l($target_title, 'node/' . $target_nid, ['attributes' => ['target' => '_blank']]) : t('Node @nid no longer exists.', ['@nid' => $target_nid]))
       . ' <em>(' . t('confirmed interchangeable by a decision model') . ')</em></dd>';
   }
+  $similar_page = '';
+  if (!empty($score['similar_nid'])) {
+    $similar_title = db_query('SELECT title FROM {node} WHERE nid = :nid', [':nid' => (int) $score['similar_nid']])->fetchField();
+    if ($similar_title !== FALSE) {
+      $similar_page = '<dt>' . t('Most similar page') . '</dt><dd>' . l($similar_title, 'node/' . (int) $score['similar_nid'], ['attributes' => ['target' => '_blank']]) . '</dd>';
+    }
+  }
   $form['summary'] = [
     '#markup' => '<h2>' . check_plain($score['title']) . '</h2>'
       . '<p>' . l(t('View published node'), 'node/' . (int) $score['nid'], ['attributes' => ['target' => '_blank']])
@@ -508,28 +524,52 @@ function ai_content_audit_rot_detail_form($form, &$form_state, $sid) {
       . '<dl>'
       . '<dt>' . t('ROT classification') . '</dt><dd><strong>' . check_plain($score['rot_type']) . '</strong></dd>'
       . '<dt>' . t('Similarity score') . '</dt><dd>' . round($score['similarity_score'], 3) . '</dd>'
+      . $similar_page
       . '<dt>' . t('Node age') . '</dt><dd>' . round($score['node_age_months'], 1) . ' ' . t('months') . '</dd>'
       . '<dt>' . t('Last updated') . '</dt><dd>' . round($score['age_months'], 1) . ' ' . t('months') . '</dd>'
       . '<dt>' . t('Staleness score') . '</dt><dd>' . round($score['age_score'], 3) . '</dd>'
       . '<dt>' . t('Traffic score') . '</dt><dd>' . round($score['traffic_score'], 3) . '</dd>'
       . '<dt>' . t('ROT priority') . '</dt><dd>' . round($score['composite_score'], 3) . '</dd>'
       . '<dt>' . t('Recommendation') . '</dt><dd>' . check_plain($score['recommended_action']) . '</dd>'
+      . '<dt>' . t('Reason') . '</dt><dd>' . check_plain((string) ($score['reason'] ?? '')) . '</dd>'
       . $merge_target
       . '<dt>' . t('Status') . '</dt><dd>' . check_plain($score['review_state']) . '</dd>'
       . '</dl>',
   ];
+  if ($node && function_exists('ai_content_lifecycle_current_results')) {
+    $check = ai_content_audit_lifecycle_results([$node->nid]);
+    $rows = [];
+    foreach ($check ? $check[$node->nid]['issues'] : [] as $issue) {
+      $rows[] = [check_plain($issue['severity']), check_plain($issue['quote']), check_plain($issue['explanation'])];
+    }
+    $form['issues'] = [
+      '#theme' => 'table',
+      '#caption' => t('Content check'),
+      '#header' => [t('Severity'), t('Text on the page'), t('Problem')],
+      '#rows' => $rows,
+      '#empty' => $check ? t('No problems found.') : t('This page has not been checked since its last change.'),
+    ];
+  }
   $form['#rot_score'] = $score;
   module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.tools');
   $draft_reason = $node ? ai_content_audit_draft_unavailable_reason($node) : t('The page is no longer available.');
   if ($draft_reason) {
     $form['draft_unavailable'] = ['#markup' => '<p>' . check_plain($draft_reason) . '</p>'];
   }
+  $can_draft = !$draft_reason && !in_array($score['recommended_action'], ['prune', 'merge'], TRUE);
+  $form['ai_request'] = [
+    '#type' => 'textarea',
+    '#title' => t('What should the AI change? (optional)'),
+    '#description' => t('For example: "Make this title unique." Leave it empty to let the AI decide what would improve the page. The result is a draft for you to approve.'),
+    '#rows' => 2,
+    '#access' => $can_draft,
+  ];
   $form['actions'] = ['#type' => 'actions'];
   $form['actions']['suggest_ai_edit'] = [
     '#type' => 'submit',
     '#value' => t('Suggest AI edit'),
     '#op' => 'suggest_ai_edit',
-    '#access' => !$draft_reason && !in_array($score['rot_type'], ['redundant', 'redundant_outdated'], TRUE),
+    '#access' => $can_draft,
   ];
   $form['actions']['mark_editing'] = [
     '#type' => 'submit',
@@ -581,7 +621,7 @@ function ai_content_audit_rot_detail_form_submit($form, &$form_state) {
 
   if ($op === 'suggest_ai_edit') {
     module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.llm');
-    $result = ai_content_audit_auto_draft_node_edit($score);
+    $result = ai_content_audit_auto_draft_node_edit($score, trim($form_state['values']['ai_request'] ?? ''));
     if (!empty($result['error'])) {
       backdrop_set_message(t('No AI draft revision was created: @message', ['@message' => $result['error']]), 'warning');
     }
@@ -590,7 +630,12 @@ function ai_content_audit_rot_detail_form_submit($form, &$form_state) {
         ->fields(['review_state' => 'actioned', 'updated' => REQUEST_TIME])
         ->condition('sid', (int) $score['sid'])
         ->execute();
-      backdrop_set_message(t('AI draft revision proposed. Review the diff and approve it from the Action Queue.'));
+      if (!empty($result['queued'])) {
+        backdrop_set_message(t('No AI draft was created because the page needs answers from a person. The questions are in the Action Queue.'), 'warning');
+      }
+      else {
+        backdrop_set_message(t('AI draft revision proposed. Review the diff and approve it from the Action Queue.'));
+      }
     }
     $form_state['redirect'] = 'admin/config/ai/content-audit/rot/' . (int) $score['sid'];
     return;
@@ -1341,6 +1386,20 @@ function ai_content_audit_settings_form($form, &$form_state) {
     '#size' => 32,
   ];
 
+  $form['checks'] = [
+    '#type' => 'fieldset',
+    '#title' => t('Content checks'),
+  ];
+  $form['checks']['content_checks_enabled'] = [
+    '#type' => 'checkbox',
+    '#title' => t('Check page content after a scan'),
+    '#description' => module_exists('ai_content_lifecycle')
+      ? t('Sends each page that is new or changed since its last check to the AI Content Lifecycle model. The first scan checks every page and uses API credits for each one. Before you enable this, review the check instructions on the <a href="@url">AI Content Lifecycle settings</a> page.', ['@url' => url('admin/config/ai/ai-content-lifecycle')])
+      : t('Enable AI Content Lifecycle to use content checks.'),
+    '#default_value' => $config->get('content_checks_enabled') ?: 0,
+    '#disabled' => !module_exists('ai_content_lifecycle'),
+  ];
+
   $form['matching'] = [
     '#type' => 'fieldset',
     '#title' => t('Duplicate matching'),
@@ -1410,14 +1469,9 @@ function ai_content_audit_settings_form($form, &$form_state) {
   $form['llm']['auto_draft_edit_model'] = [
     '#type' => 'select',
     '#title' => t('Draft edit model'),
-    '#description' => t('Model used to generate draft revisions for canonical pages.'),
+    '#description' => t('Model used for AI draft revisions, including those requested from a ROT detail page.'),
     '#options' => ai_model_options_with_default($chat_models, 'chat'),
     '#default_value' => (string) $config->get('auto_draft_edit_model'),
-    '#states' => [
-      'visible' => [
-        ':input[name="auto_draft_edits_enabled"]' => ['checked' => TRUE],
-      ],
-    ],
   ];
 
   $form['llm']['auto_draft_edit_limit'] = [
@@ -1715,87 +1769,20 @@ function ai_content_audit_proposed_edit_diff_page($acid) {
     return ['#markup' => '<p>' . t('Could not load both revisions — the proposed draft may have been deleted.') . '</p>'];
   }
 
-  // Resolve the actual editable text for both sides. For paragraph-backed
-  // bodies, the node fields reference paragraph revisions; load those and
-  // read the raw value rather than rendering the node.
-  $target_context = !empty($state['target_context']) && is_array($state['target_context']) ? $state['target_context'] : [];
-  $original_body = '';
-  $proposed_body = '';
-  $field_label = !empty($state['target_field']) ? $state['target_field'] : 'body';
-
-  $extract_text_field_value = function ($entity, $field_name) {
-    if (!$entity || !isset($entity->{$field_name}) || !is_array($entity->{$field_name})) {
-      return '';
+  module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.fields');
+  $sides = ['original' => [], 'proposed' => []];
+  foreach (['original' => $original_node, 'proposed' => $proposed_node] as $side => $node) {
+    foreach (ai_content_audit_edit_targets($node) as $target) {
+      $sides[$side][ai_content_audit_target_key($target)] = $target['value'];
     }
-    $parts = [];
-    foreach ($entity->{$field_name} as $lang_items) {
-      if (!is_array($lang_items)) {
-        continue;
-      }
-      foreach ($lang_items as $entry) {
-        if (is_array($entry) && !empty($entry['value'])) {
-          $parts[] = $entry['value'];
-        }
-      }
-    }
-    return implode("\n\n", $parts);
-  };
-
-  $diag = [];
-
-  if (!empty($target_context['target_type']) && $target_context['target_type'] === 'paragraph_field' && module_exists('paragraphs')) {
-    $original_paragraph_rev = !empty($state['paragraph_previous_revision_id'])
-      ? (int) $state['paragraph_previous_revision_id']
-      : (!empty($target_context['revision_id']) ? (int) $target_context['revision_id'] : 0);
-    $proposed_paragraph_rev = !empty($state['paragraph_proposed_revision_id'])
-      ? (int) $state['paragraph_proposed_revision_id']
-      : 0;
-
-    // Legacy rows without paragraph_proposed_revision_id: pick the smallest
-    // paragraph revision newer than the original.
-    if (!$proposed_paragraph_rev && !empty($target_context['item_id']) && $original_paragraph_rev) {
-      $proposed_paragraph_rev = (int) db_query(
-        'SELECT MIN(revision_id) FROM {paragraphs_item_revision} WHERE item_id = :id AND revision_id > :prev',
-        [':id' => (int) $target_context['item_id'], ':prev' => $original_paragraph_rev]
-      )->fetchField();
-    }
-
-    // If we still don't have a proposed revision and the paragraph has more
-    // than one revision, fall back to its current default revision.
-    if (!$proposed_paragraph_rev && !empty($target_context['item_id'])) {
-      $current_default = (int) db_query(
-        'SELECT revision_id FROM {paragraphs_item} WHERE item_id = :id',
-        [':id' => (int) $target_context['item_id']]
-      )->fetchField();
-      if ($current_default && $current_default !== $original_paragraph_rev) {
-        $proposed_paragraph_rev = $current_default;
-      }
-    }
-
-    $field_name = $target_context['field_name'];
-    if ($original_paragraph_rev) {
-      $p = paragraphs_item_revision_load($original_paragraph_rev);
-      $original_body = $extract_text_field_value($p, $field_name);
-    }
-    if ($proposed_paragraph_rev) {
-      $p = paragraphs_item_revision_load($proposed_paragraph_rev);
-      $proposed_body = $extract_text_field_value($p, $field_name);
-    }
-
-    $field_label = $target_context['paragraph_bundle'] . '.' . $field_name . ' (paragraph #' . (!empty($target_context['item_id']) ? (int) $target_context['item_id'] : '?') . ')';
-    $diag['paragraph_item_id'] = !empty($target_context['item_id']) ? (int) $target_context['item_id'] : 0;
-    $diag['original_paragraph_rev'] = $original_paragraph_rev;
-    $diag['proposed_paragraph_rev'] = $proposed_paragraph_rev;
-    $diag['original_body_len'] = strlen($original_body);
-    $diag['proposed_body_len'] = strlen($proposed_body);
   }
-  else {
-    $field_name = !empty($state['target_field']) ? $state['target_field'] : 'body';
-    $original_body = $extract_text_field_value($original_node, $field_name);
-    $proposed_body = $extract_text_field_value($proposed_node, $field_name);
-    $diag['target_field'] = $field_name;
-    $diag['original_body_len'] = strlen($original_body);
-    $diag['proposed_body_len'] = strlen($proposed_body);
+  $changes = [];
+  foreach (array_keys($sides['original'] + $sides['proposed']) as $key) {
+    $change = [$sides['original'][$key] ?? '', $sides['proposed'][$key] ?? ''];
+    if ($change[0] !== $change[1]) {
+      // Copies of the same text are shown once.
+      $changes[implode("\n", array_map('ai_content_audit_normalize_text_for_compare', $change))] = $change;
+    }
   }
 
   $reason = !empty($candidate['proposed_action_detail']) ? $candidate['proposed_action_detail'] : '';
@@ -1809,29 +1796,9 @@ function ai_content_audit_proposed_edit_diff_page($acid) {
 
   if ($reason !== '') {
     $out['reason'] = [
-      '#markup' => '<p><strong>' . t('AI reason:') . '</strong> ' . check_plain($reason) . '</p>',
+      '#markup' => '<p><strong>' . t('AI reason:') . '</strong> ' . nl2br(check_plain($reason)) . '</p>',
     ];
   }
-
-  $diag_lines = [t('Comparing field: @f', ['@f' => $field_label])];
-  $diag_lines[] = t('Node vid @c → @p', ['@c' => $current_vid ?: '(node default)', '@p' => $proposed_vid]);
-  foreach ($diag as $k => $v) {
-    $diag_lines[] = check_plain($k) . ' = ' . check_plain((string) $v);
-  }
-  $out['meta'] = [
-    '#markup' => '<p style="color:var(--gin-color-text-light,#666);font-size:0.9em">' . implode(' · ', $diag_lines) . '</p>',
-  ];
-
-  // Show the raw extracted source on both sides so you can see what was fed
-  // into the diff (useful when the diff comes up empty).
-  $out['raw'] = [
-    '#markup' => '<details><summary>' . t('Raw extracted text (debug)') . '</summary>'
-      . '<h4>' . t('Original (raw value)') . '</h4>'
-      . '<pre style="white-space:pre-wrap;background:var(--gin-bg-layer2,#f5f5f5);color:var(--gin-color-text,inherit);padding:.5em;max-height:300px;overflow:auto">' . check_plain($original_body) . '</pre>'
-      . '<h4>' . t('Proposed (raw value)') . '</h4>'
-      . '<pre style="white-space:pre-wrap;background:var(--gin-bg-layer2,#f5f5f5);color:var(--gin-color-text,inherit);padding:.5em;max-height:300px;overflow:auto">' . check_plain($proposed_body) . '</pre>'
-      . '</details>',
-  ];
 
   // Title diff.
   if ($original_node->title !== $proposed_node->title) {
@@ -1842,45 +1809,64 @@ function ai_content_audit_proposed_edit_diff_page($acid) {
     ];
   }
 
-  // Body diff. Strip tags so the inline diff focuses on words, not markup.
-  $original_text = trim(html_entity_decode(strip_tags(preg_replace('/<\s*br\s*\/?\s*>/i', "\n", $original_body)), ENT_QUOTES, 'UTF-8'));
-  $proposed_text = trim(html_entity_decode(strip_tags(preg_replace('/<\s*br\s*\/?\s*>/i', "\n", $proposed_body)), ENT_QUOTES, 'UTF-8'));
-
-  if ($original_text === '' && $proposed_text === '') {
-    $out['body_empty'] = ['#markup' => '<p>' . t('No body text on either side.') . '</p>'];
+  // Strip tags so the inline diff shows words, then list link changes, which
+  // the stripped text would hide.
+  $plain = function ($html) {
+    return trim(html_entity_decode(strip_tags(preg_replace('/<\s*br\s*\/?\s*>/i', "\n", $html)), ENT_QUOTES, 'UTF-8'));
+  };
+  $links = function ($html) {
+    preg_match_all('/<a\b[^>]*\bhref\s*=\s*["\']?([^"\'\s>]+)/i', $html, $matches);
+    return array_map('decode_entities', $matches[1]);
+  };
+  if ($changes) {
+    $out['text_heading'] = ['#markup' => '<h3>' . t('Text') . '</h3>'];
   }
-  elseif ($original_text === $proposed_text) {
-    $out['body_nochange'] = ['#markup' => '<p><em>' . t('Body text is identical after stripping markup — proposal contained only formatting/whitespace changes.') . '</em></p>'];
+  elseif ($original_node->title === $proposed_node->title) {
+    $out['no_change'] = ['#markup' => '<p>' . t('The draft has the same text as the published page.') . '</p>'];
   }
-  else {
-    $out['body_heading'] = ['#markup' => '<h3>' . t('Body') . ' <span style="font-weight:normal;color:var(--gin-color-text-light,#666);font-size:.8em">' . t('(inline word diff, markup stripped)') . '</span></h3>'];
-    if (module_exists('diff')) {
-      module_load_include('inc', 'diff', 'includes/diff.backdrop_diff_inline');
+  $use_diff = module_exists('diff');
+  if ($use_diff) {
+    module_load_include('inc', 'diff', 'includes/diff.backdrop_diff_inline');
+  }
+  foreach (array_values($changes) as $number => [$original, $proposed]) {
+    $original_text = $plain($original);
+    $proposed_text = $plain($proposed);
+    if ($original_text === $proposed_text) {
+      $out["text_$number"] = ['#markup' => '<p><em>' . t('The words are the same. Only links or formatting changed.') . '</em></p>'];
+    }
+    elseif ($use_diff) {
       $renderer = new BackdropDiffInline($original_text, $proposed_text);
-      $out['body_diff'] = [
-        '#markup' => '<div class="diff-inline" style="padding:1em;border:1px solid var(--gin-border-color,#ccc);background:var(--gin-bg-layer2,#fafafa);color:var(--gin-color-text,inherit);white-space:pre-wrap;font-family:inherit;line-height:1.5">' . $renderer->render() . '</div>',
-        '#attached' => [
-          'css' => [
-            backdrop_get_path('module', 'diff') . '/css/diff.default.css',
-          ],
-        ],
-      ];
-      // Inline style overrides — Diff's default CSS is for table view and the
-      // inline highlight selectors may not be obvious without explicit rules.
-      $out['body_diff_css'] = [
-        '#markup' => '<style>'
-          . '.diff-inline .diff-added,.diff-inline ins{background:var(--gin-status-success-bg,#dfd);text-decoration:none;padding:0 2px}'
-          . '.diff-inline .diff-deleted,.diff-inline del{background:var(--gin-status-danger-bg,#fdd);text-decoration:line-through;padding:0 2px}'
-          . '.diff-inline .diff-changed{background:var(--gin-status-warning-bg,#ffd);padding:0 2px}'
-          . '</style>',
+      $out["text_$number"] = [
+        '#markup' => '<div class="diff-inline" style="padding:1em;margin-bottom:1em;border:1px solid var(--gin-border-color,#ccc);background:var(--gin-bg-layer2,#fafafa);color:var(--gin-color-text,inherit);white-space:pre-wrap;font-family:inherit;line-height:1.5">' . $renderer->render() . '</div>',
+        '#attached' => ['css' => [backdrop_get_path('module', 'diff') . '/css/diff.default.css']],
       ];
     }
     else {
-      $out['body_diff'] = [
+      $out["text_$number"] = [
         '#markup' => '<h4>' . t('Original') . '</h4><pre style="white-space:pre-wrap;background:var(--gin-status-danger-bg,#fee);color:var(--gin-color-text,inherit);padding:.5em">' . check_plain($original_text) . '</pre>'
           . '<h4>' . t('Proposed') . '</h4><pre style="white-space:pre-wrap;background:var(--gin-status-success-bg,#efe);color:var(--gin-color-text,inherit);padding:.5em">' . check_plain($proposed_text) . '</pre>',
       ];
     }
+    $link_changes = [];
+    foreach (array_diff($links($original), $links($proposed)) as $address) {
+      $link_changes[] = t('Link removed: @address', ['@address' => $address]);
+    }
+    foreach (array_diff($links($proposed), $links($original)) as $address) {
+      $link_changes[] = t('Link added: @address', ['@address' => $address]);
+    }
+    if ($link_changes) {
+      $out["links_$number"] = ['#theme' => 'item_list', '#items' => $link_changes];
+    }
+  }
+  if ($use_diff) {
+    // Diff's default CSS is for its table view.
+    $out['diff_css'] = [
+      '#markup' => '<style>'
+        . '.diff-inline .diff-added,.diff-inline ins{background:var(--gin-status-success-bg,#dfd);text-decoration:none;padding:0 2px}'
+        . '.diff-inline .diff-deleted,.diff-inline del{background:var(--gin-status-danger-bg,#fdd);text-decoration:line-through;padding:0 2px}'
+        . '.diff-inline .diff-changed{background:var(--gin-status-warning-bg,#ffd);padding:0 2px}'
+        . '</style>',
+    ];
   }
 
   return $out;

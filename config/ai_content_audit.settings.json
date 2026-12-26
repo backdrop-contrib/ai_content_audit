@@ -8,6 +8,7 @@
   "search_api_index": "",
   "bundle_filter_mode": "exclude",
   "excluded_bundles": {},
+  "content_checks_enabled": 0,
   "llm_summaries_enabled": 0,
   "summary_model": "",
   "auto_draft_edits_enabled": 0,

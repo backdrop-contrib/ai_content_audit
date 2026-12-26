@@ -184,7 +184,7 @@ function ai_content_audit_ai_tools_definitions() {
         'type' => 'function',
         'function' => [
           'name' => 'audit_get_node_content',
-          'description' => 'Read the current title, text fields, and ai_content_lifecycle analysis for a node. The lifecycle.ai_analysis field contains AI-generated reasons why the content may be outdated or problematic — use this context when drafting proposed edits or classifying ROT.',
+          'description' => 'Read the current title, text fields, and ai_content_lifecycle analysis for a node. The lifecycle.issues field lists problems found on the page, each with a type, severity, exact quote, and explanation. Use it when drafting proposed edits or classifying ROT. When lifecycle.is_current is false, the page has changed since its last check or was never checked in this form, so confirm its analysis against the text.',
           'parameters' => [
             'type' => 'object',
             'properties' => [
@@ -209,14 +209,14 @@ function ai_content_audit_ai_tools_definitions() {
         'type' => 'function',
         'function' => [
           'name' => 'audit_list_findings',
-          'description' => 'List the highest priority pending page findings from the latest completed scan, including pages outside duplicate clusters. Read an individual page with audit_get_node_content before suggesting an edit.',
+          'description' => 'List the highest priority pending page findings from the latest completed scan, including pages outside duplicate clusters. Each finding has a reason and the most similar page, if any. Read an individual page with audit_get_node_content before suggesting an edit.',
           'parameters' => [
             'type' => 'object',
             'properties' => [
               'recommended_action' => [
                 'type' => 'string',
-                'description' => 'Filter to one recommendation, such as refresh. Omit to return all recommendation types.',
-                'enum' => ['refresh', 'review', 'retire', 'prune', 'merge'],
+                'description' => 'Filter to one recommendation, such as refresh. Omit to return everything except pages to keep. "refresh" means that a content check found a problem.',
+                'enum' => ['refresh', 'review', 'retire', 'prune', 'merge', 'keep'],
               ],
               'limit' => [
                 'type' => 'integer',
@@ -239,7 +239,7 @@ function ai_content_audit_ai_tools_definitions() {
         'type' => 'function',
         'function' => [
           'name' => 'audit_propose_edit',
-          'description' => 'Save proposed text edits to a node as a draft revision so an admin can review the diff and approve or reject. Call audit_get_node_content first to read current content and lifecycle analysis. Use the lifecycle.ai_analysis to understand what specifically is outdated or problematic, and address those issues in your proposed edits.',
+          'description' => 'Save proposed text edits to a node as a draft revision so an admin can review the diff and approve or reject. Call audit_get_node_content first to read current content and lifecycle.issues. Improve the page with proposed_edits and proposed_title, and leave other text alone. When a change needs a fact that is not on the page, do not guess: name the missing fact in the reason.',
           'parameters' => [
             'type' => 'object',
             'properties' => [
@@ -259,9 +259,27 @@ function ai_content_audit_ai_tools_definitions() {
                 'type' => 'string',
                 'description' => 'Proposed new title. Omit to keep existing title.',
               ],
+              'proposed_edits' => [
+                'type' => 'array',
+                'description' => 'Preferred way to change text. Each edit replaces one passage and leaves the rest of the page as it is. Edits can be in different fields.',
+                'items' => [
+                  'type' => 'object',
+                  'properties' => [
+                    'find' => [
+                      'type' => 'string',
+                      'description' => 'Passage copied character for character from primary_edit_target, fields, or paragraph_targets, including HTML. It must appear there exactly once.',
+                    ],
+                    'replace' => [
+                      'type' => 'string',
+                      'description' => 'Replacement text. Keep images and embeds. Use only link addresses that are on the page.',
+                    ],
+                  ],
+                  'required' => ['find', 'replace'],
+                ],
+              ],
               'proposed_body' => [
                 'type' => 'string',
-                'description' => 'Proposed new body text. Omit to keep existing body.',
+                'description' => 'Complete replacement for the body text. Use only when small edits cannot fix the page. Omit to keep existing body.',
               ],
               'proposed_summary' => [
                 'type' => 'string',
@@ -651,8 +669,11 @@ function ai_content_audit_execute_get_node_content(array $args) {
       [':type' => 'node', ':nid' => $nid]
     )->fetchAssoc();
     if ($lc_row) {
+      $check = ai_content_audit_lifecycle_results([$nid]);
       $lifecycle = [
         'review_status' => $lc_row['review_status'],
+        'is_current'    => (bool) $check,
+        'issues'        => $check ? $check[$nid]['issues'] : [],
         'ai_analysis'   => $lc_row['ai_results'],
         'analyzed_date' => $lc_row['changed'] ? date('Y-m-d', $lc_row['changed']) : '',
       ];
@@ -693,11 +714,15 @@ function ai_content_audit_execute_list_findings(array $args) {
   $query->fields('s', [
     'sid', 'nid', 'title', 'bundle', 'rot_type', 'recommended_action',
     'similarity_score', 'age_months', 'node_age_months', 'composite_score', 'merge_into_nid',
+    'similar_nid', 'reason',
   ]);
   $query->condition('s.run_id', $run_id);
   $query->condition('s.review_state', 'pending');
   if (!empty($args['recommended_action'])) {
     $query->condition('s.recommended_action', $args['recommended_action']);
+  }
+  else {
+    $query->condition('s.recommended_action', 'keep', '<>');
   }
   $query->condition('n.status', NODE_PUBLISHED);
   $pending_drafts = db_select('ai_content_audit_candidate', 'c')
@@ -741,6 +766,20 @@ function ai_content_audit_draft_unavailable_reason(Node $node) {
  * Execute: stage an edit without replacing the current revision.
  */
 function ai_content_audit_execute_propose_edit(array $args) {
+  return ai_content_audit_save_proposed_edit($args);
+}
+
+/**
+ * Save proposed changes as an inactive draft with a review item.
+ *
+ * @param array $args
+ *   Arguments of the audit_propose_edit tool, plus an optional
+ *   'target_context' for proposed_body.
+ * @param string $known_text
+ *   Text besides the page that may supply link addresses, such as a person's
+ *   request.
+ */
+function ai_content_audit_save_proposed_edit(array $args, $known_text = '') {
   $acid = (int) ($args['acid'] ?? 0);
   $nid = (int) ($args['nid'] ?? 0);
   $reason = (string) ($args['reason'] ?? '');
@@ -800,66 +839,73 @@ function ai_content_audit_execute_propose_edit(array $args) {
     }
     $node = clone $node;
     $target_context = $args['target_context'] ?? [];
-    if (!$target_context) {
-      if (!empty($args['target_field'])) {
-        $target_context = ['target_type' => 'node_field', 'field_name' => $args['target_field']];
-      }
-      else {
-        $target_context = ai_content_audit_pick_primary_edit_target($node);
-      }
+    $proposed_edits = is_array($args['proposed_edits'] ?? NULL) ? $args['proposed_edits'] : [];
+    if ($proposed_edits && !empty($args['proposed_body'])) {
+      return ['error' => 'Send proposed_edits or proposed_body, not both.'];
     }
-
-    $target_field = $target_context['field_name'] ?? '';
-    $paragraph_item_id = 0;
-    $paragraph_previous_revision_id = 0;
-    if (($target_context['target_type'] ?? '') === 'paragraph_field') {
-      // Resolve the coordinates against the current host, not caller data.
-      $matched = [];
-      $identity = ['host_field', 'host_langcode', 'delta', 'item_id', 'revision_id', 'field_name'];
-      foreach (ai_content_audit_collect_paragraph_text_targets($node) as $target) {
-        $same = TRUE;
-        foreach ($identity as $key) {
-          if (!isset($target_context[$key]) || (string) $target[$key] !== (string) $target_context[$key]) {
-            $same = FALSE;
-            break;
-          }
-        }
-        if ($same) {
-          $matched = $target;
-          break;
-        }
-      }
-      if (!$matched) {
-        return ['error' => 'The selected paragraph no longer matches the active revision. Read the page again.'];
-      }
-      $target_context = $matched;
-      $paragraph_item_id = $matched['item_id'];
-      $paragraph_previous_revision_id = $matched['revision_id'];
-      $current_body = $matched['value'];
-      $current_summary = $matched['summary'];
-    }
-    else {
-      $fields = ai_content_audit_collect_editable_text_fields($node);
-      $current_body = $fields[$target_field] ?? '';
-      $current_summary = $fields[$target_field . '__summary'] ?? '';
+    $targets = [];
+    foreach (ai_content_audit_edit_targets($node) as $target) {
+      $targets[ai_content_audit_target_key($target)] = $target;
     }
     $title = !empty($args['proposed_title']) ? $args['proposed_title'] : $node->title;
-    $body = !empty($args['proposed_body']) ? filter_xss_admin($args['proposed_body']) : $current_body;
-    $summary = isset($args['proposed_summary']) ? filter_xss_admin($args['proposed_summary']) : $current_summary;
-    if (ai_content_audit_normalize_text_for_compare($title) === ai_content_audit_normalize_text_for_compare($node->title) &&
-      ai_content_audit_normalize_text_for_compare($body) === ai_content_audit_normalize_text_for_compare($current_body) &&
-      ai_content_audit_normalize_text_for_compare($summary) === ai_content_audit_normalize_text_for_compare($current_summary)) {
+    $title_changed = ai_content_audit_normalize_text_for_compare($title) !== ai_content_audit_normalize_text_for_compare($node->title);
+    // New values and summaries, keyed by target.
+    $changes = [];
+    if ($proposed_edits) {
+      $edited = ai_content_audit_apply_page_edits($targets, $proposed_edits, $known_text);
+      if ($edited['rejected']) {
+        $key = key($edited['rejected']);
+        return ['error' => 'Edit ' . ((int) $key + 1) . ' cannot be applied. ' . $edited['rejected'][$key]];
+      }
+      // Only the replacements are checked for unsafe markup. Filtering the
+      // whole field would strip existing styles and embeds.
+      foreach ($edited['values'] as $key => $value) {
+        $changes[$key] = [$value, NULL];
+      }
+    }
+    elseif (!empty($args['proposed_body']) || isset($args['proposed_summary'])) {
+      if (!$target_context) {
+        $target_context = !empty($args['target_field'])
+          ? ['target_type' => 'node_field', 'field_name' => $args['target_field']]
+          : ai_content_audit_pick_primary_edit_target($node);
+      }
+      // Resolve the target against the current page, not caller data.
+      $key = $target_context ? ai_content_audit_target_key($target_context + ['target_type' => '', 'field_name' => '', 'item_id' => 0]) : '';
+      $chosen = $targets[$key] ?? [];
+      if (!$chosen || (isset($target_context['revision_id']) && (int) $target_context['revision_id'] !== (int) $chosen['revision_id'])) {
+        return ['error' => 'The selected text no longer matches the active revision. Read the page again.'];
+      }
+      $body = !empty($args['proposed_body']) ? filter_xss_admin($args['proposed_body']) : $chosen['value'];
+      $summary = isset($args['proposed_summary']) ? filter_xss_admin($args['proposed_summary']) : NULL;
+      $same = 'ai_content_audit_normalize_text_for_compare';
+      if ($same($body) !== $same($chosen['value']) || ($summary !== NULL && $same($summary) !== $same($chosen['summary']))) {
+        // Copies of the same text change together.
+        foreach ($targets as $key => $target) {
+          if ($same($target['value']) === $same($chosen['value'])) {
+            $changes[$key] = [$body, $summary];
+          }
+        }
+      }
+    }
+    if (!$title_changed && !$changes) {
       return ['error' => 'No meaningful content change was proposed.'];
     }
-    if (!empty($args['proposed_body']) || isset($args['proposed_summary'])) {
-      $replacement_summary = isset($args['proposed_summary']) ? $summary : NULL;
-      $updated = $paragraph_item_id
-        ? ai_content_audit_set_paragraph_target_value($node, $target_context, $body, $replacement_summary)
-        : ($target_field && ai_content_audit_set_text_field_value($node, $target_field, $body, $replacement_summary));
+    foreach ($changes as $key => $change) {
+      $updated = $targets[$key]['target_type'] === 'paragraph_field'
+        ? ai_content_audit_set_paragraph_target_value($node, $targets[$key], $change[0], $change[1])
+        : ai_content_audit_set_text_field_value($node, $targets[$key]['field_name'], $change[0], $change[1]);
       if (!$updated) {
         return ['error' => 'The proposed text could not be written to an editable field.'];
       }
     }
+    $changed_targets = array_intersect_key($targets, $changes);
+    $changed_paragraphs = array_filter($changed_targets, function ($target) {
+      return $target['target_type'] === 'paragraph_field';
+    });
+    $main_target = $changed_paragraphs ? reset($changed_paragraphs) : (reset($changed_targets) ?: ai_content_audit_pick_primary_edit_target($node));
+    $target_field = $main_target['field_name'] ?? '';
+    $paragraph_item_id = $changed_paragraphs ? $main_target['item_id'] : 0;
+    $paragraph_previous_revision_id = $changed_paragraphs ? $main_target['revision_id'] : 0;
     $node->title = backdrop_substr($title, 0, 255);
 
     if (!$acid) {
@@ -872,6 +918,9 @@ function ai_content_audit_execute_propose_edit(array $args) {
     $node->is_new_revision = TRUE;
     $node->is_active_revision = FALSE;
     $node->log = 'AI proposed edit: ' . backdrop_substr($reason, 0, 255);
+    // The URL alias belongs to the published page. A draft title must not change
+    // it before approval.
+    unset($node->path);
     node_save($node);
     $proposed_vid = (int) $node->vid;
     $active_vid = (int) db_select('node', 'n')->fields('n', ['vid'])
@@ -889,14 +938,15 @@ function ai_content_audit_execute_propose_edit(array $args) {
         throw new RuntimeException('Saving the draft changed a live paragraph revision.');
       }
       $draft_paragraphs = ai_content_audit_revision_paragraphs('node', $node);
-      if ($paragraph_item_id) {
-        $paragraph_proposed_revision_id = $draft_paragraphs[$paragraph_item_id] ?? 0;
-        if (!$paragraph_proposed_revision_id || $paragraph_proposed_revision_id === $paragraph_previous_revision_id) {
+      foreach ($changed_paragraphs as $target) {
+        $draft_revision_id = $draft_paragraphs[$target['item_id']] ?? 0;
+        if (!$draft_revision_id || $draft_revision_id === (int) $target['revision_id']) {
           throw new RuntimeException('The draft did not save a separate paragraph revision.');
         }
       }
+      $paragraph_proposed_revision_id = $draft_paragraphs[$paragraph_item_id] ?? 0;
     }
-    unset($target_context['value'], $target_context['summary']);
+    unset($main_target['value'], $main_target['summary']);
     db_update('ai_content_audit_candidate')->fields([
       'task_type' => 'edit_proposed',
       'before_state' => json_encode([
@@ -904,14 +954,14 @@ function ai_content_audit_execute_propose_edit(array $args) {
         'base_fingerprint' => $base_fingerprint,
         'proposed_vid' => $proposed_vid,
         'target_field' => $target_field,
-        'target_context' => $target_context,
+        'target_context' => $main_target,
         'paragraph_item_id' => $paragraph_item_id,
         'paragraph_previous_revision_id' => $paragraph_previous_revision_id,
         'paragraph_proposed_revision_id' => $paragraph_proposed_revision_id,
         'original_task_type' => $candidate['task_type'] ?? 'edit_queued',
         'original_status' => $candidate['status'] ?? 'edit_queued',
       ], JSON_THROW_ON_ERROR),
-      'proposed_action_detail' => backdrop_substr($reason, 0, 1024),
+      'proposed_action_detail' => backdrop_substr($reason, 0, 8000),
       'status' => 'pending',
       'error_message' => NULL,
       'updated' => REQUEST_TIME,
