@@ -17,6 +17,7 @@
  * Heavy logic is split across loaded-on-demand includes:
  *   - includes/ai_content_audit.scanner.inc   — scan / cluster pipeline.
  *   - includes/ai_content_audit.scoring.inc   — scoring + ROT classify.
+ *   - includes/ai_content_audit.traffic.inc   — traffic storage + GA4 import.
  *   - includes/ai_content_audit.llm.inc       — summaries + AI draft edits.
  *   - includes/ai_content_audit.execute.inc   — apply approved actions.
  *   - includes/ai_content_audit.tools.inc     — AI agent tool definitions.
@@ -28,11 +29,23 @@
  */
 function ai_content_audit_permission() {
   return [
+    'propose ai content audit drafts' => [
+      'title' => t('Propose AI Content Audit drafts'),
+      'description' => t('Read published audit findings and stage inactive drafts using AI tools.'),
+      'restrict access' => TRUE,
+    ],
     'administer ai content audit' => [
       'title' => t('Administer AI Content Audit'),
       'description' => t('Run scans, review clusters, and approve or reject proposed actions.'),
     ],
   ];
+}
+
+/**
+ * Check access to the read and proposal tools without granting approval access.
+ */
+function ai_content_audit_can_propose_drafts() {
+  return user_access('propose ai content audit drafts') || user_access('administer ai content audit');
 }
 
 /**
@@ -170,6 +183,8 @@ function ai_content_audit_node_score_schema() {
       'rot_type' => ['type' => 'varchar', 'length' => 32, 'not null' => TRUE, 'default' => 'review'],
       'recommended_action' => ['type' => 'varchar', 'length' => 32, 'not null' => TRUE, 'default' => 'review'],
       'merge_into_nid' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE, 'default' => 0, 'description' => 'Page a decision model confirmed this near-duplicate can merge into, or 0.'],
+      'similar_nid' => ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE, 'default' => 0, 'description' => 'The most similar page, or 0.'],
+      'reason' => ['type' => 'text', 'size' => 'big', 'not null' => FALSE, 'description' => 'Why the page received its recommendation.'],
       'review_state' => ['type' => 'varchar', 'length' => 16, 'not null' => TRUE, 'default' => 'pending'],
       'created' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
       'updated' => ['type' => 'int', 'not null' => TRUE, 'default' => 0],
@@ -194,9 +209,13 @@ function ai_content_audit_ensure_node_score_table() {
   if (!db_table_exists('ai_content_audit_node_score')) {
     db_create_table('ai_content_audit_node_score', ai_content_audit_node_score_schema());
   }
-  elseif (!db_field_exists('ai_content_audit_node_score', 'merge_into_nid')) {
+  else {
     $schema = ai_content_audit_node_score_schema();
-    db_add_field('ai_content_audit_node_score', 'merge_into_nid', $schema['fields']['merge_into_nid']);
+    foreach (['merge_into_nid', 'similar_nid', 'reason'] as $field) {
+      if (!db_field_exists('ai_content_audit_node_score', $field)) {
+        db_add_field('ai_content_audit_node_score', $field, $schema['fields'][$field]);
+      }
+    }
   }
 }
 
@@ -205,8 +224,13 @@ function ai_content_audit_ensure_node_score_table() {
  *
  * Each tick either starts a new scan run or advances the current one by
  * cron_batch_size nodes. Finalization triggers automatically on last batch.
+ * Google Analytics traffic is imported daily, even when cron scans are off.
  */
 function ai_content_audit_cron() {
+  // Before the scan, so that a new run scores with current traffic.
+  module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.traffic');
+  ai_content_audit_cron_refresh_traffic();
+
   $config = config('ai_content_audit.settings');
   if (!$config->get('cron_enabled')) {
     return;
@@ -238,29 +262,32 @@ function ai_content_audit_cron() {
     '@total' => $result['total'],
     '@fin'   => $result['finalized'] ? ' Finalized.' : '',
   ]);
+}
 
-  // Apply lifecycle signals to the most recently completed run. This runs on
-  // every cron tick so that signals are folded in once async lifecycle jobs
-  // (queued during finalize_run) have written their review_status = 'analyzed'
-  // rows — which happens after finalization, not during it.
-  if (module_exists('ai_content_lifecycle')) {
-    $recent_run = db_query(
-      "SELECT run_id FROM {ai_content_audit_run} WHERE status = 'complete' ORDER BY finished DESC LIMIT 1"
-    )->fetchField();
-    if ($recent_run) {
-      module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scoring');
-      $upgraded = ai_content_audit_apply_lifecycle_signals($recent_run);
+/**
+ * Return current content checks from AI Content Lifecycle, keyed by nid.
+ *
+ * Pages without a check since their last change are left out.
+ */
+function ai_content_audit_lifecycle_results(array $nids) {
+  return function_exists('ai_content_lifecycle_current_results') ? ai_content_lifecycle_current_results($nids) : [];
+}
 
-      // When clusters were upgraded (review → refresh), run auto-draft again
-      // so newly eligible clusters get proposals. auto_draft_cluster_edit()
-      // already skips clusters that already have an edit_proposed candidate,
-      // so this re-run is idempotent.
-      if ($upgraded > 0 && module_exists('ai') && $config->get('auto_draft_edits_enabled')) {
-        module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.llm');
-        ai_content_audit_auto_draft_cluster_edits($recent_run);
-      }
-    }
+/**
+ * Implements hook_content_lifecycle_insert().
+ */
+function ai_content_audit_content_lifecycle_insert($lifecycle) {
+  if ($lifecycle->entity_type === 'node') {
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scoring');
+    ai_content_audit_reassess_node($lifecycle->entity_id);
   }
+}
+
+/**
+ * Implements hook_content_lifecycle_update().
+ */
+function ai_content_audit_content_lifecycle_update($lifecycle) {
+  ai_content_audit_content_lifecycle_insert($lifecycle);
 }
 
 /**
@@ -335,8 +362,8 @@ function ai_content_audit_run_id() {
  *
  * Historical runs remain available from the Runs tab, but the default
  * dashboard/list views must not mix their clusters with the current scan.
- * A finalizing run is usable only after it has written at least one cluster.
- * This also permits a completed scan with zero clusters to clear the list.
+ * A completed scan with zero clusters clears the duplicate list. A partial
+ * run cannot replace completed findings.
  *
  * @return string
  *   Run ID, or an empty string when no usable run exists.
@@ -346,11 +373,7 @@ function ai_content_audit_latest_cluster_run_id() {
     "SELECT r.run_id
        FROM {ai_content_audit_run} r
       WHERE r.status = 'complete'
-         OR (r.status = 'finalizing' AND EXISTS (
-              SELECT 1 FROM {ai_content_audit_cluster} c
-               WHERE c.run_id = r.run_id
-            ))
-      ORDER BY r.started DESC
+      ORDER BY r.started DESC, r.rid DESC
       LIMIT 1"
   )->fetchField();
 }
@@ -382,8 +405,8 @@ function ai_content_audit_queue_rot_candidate(array $score, $task_type = 'edit_q
   }
   $status = in_array($task_type, ['retire', 'prune', 'merge'], TRUE) ? 'pending' : 'edit_queued';
   $existing = db_query(
-    "SELECT acid FROM {ai_content_audit_candidate}
-      WHERE run_id = :run_id AND nid = :nid
+    "SELECT acid, task_type, status FROM {ai_content_audit_candidate}
+      WHERE (run_id = :run_id OR cluster_id = 0) AND nid = :nid
         AND status NOT IN (:statuses)
       ORDER BY acid DESC LIMIT 1",
     [
@@ -391,15 +414,18 @@ function ai_content_audit_queue_rot_candidate(array $score, $task_type = 'edit_q
       ':nid' => (int) $score['nid'],
       ':statuses' => ['rejected', 'ignored', 'applied', 'failed'],
     ]
-  )->fetchField();
+  )->fetchAssoc();
 
   if ($existing) {
+    if ($existing['task_type'] === 'edit_proposed' || $existing['status'] === 'approved') {
+      return 0;
+    }
     db_update('ai_content_audit_candidate')->fields([
       'task_type' => $task_type,
       'status' => $status,
       'updated' => REQUEST_TIME,
-    ])->condition('acid', (int) $existing)->execute();
-    return (int) $existing;
+    ])->condition('acid', (int) $existing['acid'])->execute();
+    return (int) $existing['acid'];
   }
 
   return (int) db_insert('ai_content_audit_candidate')->fields([
@@ -459,194 +485,169 @@ function ai_content_audit_set_canonical($cluster_id, $acid) {
     ->condition('cid', $cluster_id)
     ->execute();
 
+  module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scoring');
+  foreach (ai_content_audit_load_candidates($cluster_id) as $member) {
+    ai_content_audit_reassess_node($member['nid']);
+  }
+
   return TRUE;
 }
 
 /**
- * Update candidate status.
+ * Update candidates that still await a review decision.
  */
 function ai_content_audit_update_candidate_status(array $acids, $status, $uid = 0) {
-  if (empty($acids)) {
-    return;
+  if (!$acids) {
+    return 0;
   }
-  if ($status === 'rejected') {
-    $restore_rows = db_query(
-      'SELECT acid, before_state FROM {ai_content_audit_candidate} WHERE acid IN (:acids) AND task_type = :type',
-      [':acids' => $acids, ':type' => 'edit_proposed']
-    )->fetchAllAssoc('acid', PDO::FETCH_ASSOC);
+  $fields = ['status' => $status, 'updated' => REQUEST_TIME];
 
-    foreach ($restore_rows as $acid => $row) {
-      $vids = !empty($row['before_state']) ? json_decode($row['before_state'], TRUE) : [];
-
-      // Legacy fallback: rows rejected before this fix landed only stored
-      // target_context, not paragraph_proposed_revision_id. Reconstruct the
-      // pointers so re-running reject on those rows still unwinds them.
-      if (
-        empty($vids['paragraph_proposed_revision_id']) &&
-        !empty($vids['target_context']) &&
-        is_array($vids['target_context']) &&
-        !empty($vids['target_context']['target_type']) &&
-        $vids['target_context']['target_type'] === 'paragraph_field' &&
-        !empty($vids['target_context']['item_id']) &&
-        !empty($vids['target_context']['revision_id'])
-      ) {
-        $legacy_item_id = (int) $vids['target_context']['item_id'];
-        $legacy_prev_rev = (int) $vids['target_context']['revision_id'];
-        // Any paragraph revision for this item with id greater than the
-        // recorded original is a candidate orphan. Pick the smallest one
-        // greater than the original — that's what propose_edit would have
-        // created.
-        $orphan_rev = db_query(
-          'SELECT MIN(revision_id) FROM {paragraphs_item_revision} WHERE item_id = :id AND revision_id > :prev',
-          [':id' => $legacy_item_id, ':prev' => $legacy_prev_rev]
-        )->fetchField();
-        if ($orphan_rev) {
-          $vids['paragraph_item_id'] = $legacy_item_id;
-          $vids['paragraph_previous_revision_id'] = $legacy_prev_rev;
-          $vids['paragraph_proposed_revision_id'] = (int) $orphan_rev;
-        }
-      }
-
-      // Capture the paragraph's current default revision BEFORE deleting the
-      // node revision. node_revision_delete() fires field_attach_delete_revision
-      // which fires paragraphs_field_delete_revision() which calls
-      // ParagraphsItemEntity::deleteRevision() on the paragraph revisions the
-      // node revision pointed at. That method has a side effect when the
-      // deleted revision is non-default: it mutates paragraphs_item.revision_id
-      // to an arbitrary other revision and sets archived = 1, silently
-      // reverting the live site to an older paragraph revision. We restore
-      // the correct pointer after the cascade.
-      $pre_delete_paragraph_default = NULL;
-      $paragraph_item_id = !empty($vids['paragraph_item_id']) ? (int) $vids['paragraph_item_id'] : 0;
-      if ($paragraph_item_id && module_exists('paragraphs')) {
-        $pre_delete_paragraph_default = (int) db_query(
-          'SELECT revision_id FROM {paragraphs_item} WHERE item_id = :id',
-          [':id' => $paragraph_item_id]
-        )->fetchField();
-      }
-
-      if (!empty($vids['proposed_vid']) && function_exists('node_revision_delete')) {
-        node_revision_delete((int) $vids['proposed_vid']);
-      }
-
-      // Repair paragraphs_item.revision_id if the cascade above clobbered it,
-      // and ensure the orphan proposed revision is actually gone.
-      // Two cases:
-      //   - Proposed paragraph rev WAS the default (no human edit landed in
-      //     between): re-point to the previous revision so the live node
-      //     renders the original text. The cascade's entity_plus_revision_delete
-      //     refuses to delete a default revision, so we also have to delete
-      //     the orphan revision row here ourselves.
-      //   - Proposed paragraph rev was NOT the default (a newer edit existed):
-      //     restore the pre-delete default so the live node keeps rendering
-      //     the newest accepted edit.
-      if ($paragraph_item_id && $pre_delete_paragraph_default && module_exists('paragraphs')) {
-        $proposed_rev_id = !empty($vids['paragraph_proposed_revision_id']) ? (int) $vids['paragraph_proposed_revision_id'] : 0;
-        $previous_rev_id = !empty($vids['paragraph_previous_revision_id']) ? (int) $vids['paragraph_previous_revision_id'] : 0;
-        $target_rev = NULL;
-        if ($pre_delete_paragraph_default === $proposed_rev_id && $previous_rev_id && $previous_rev_id !== $proposed_rev_id) {
-          $target_rev = $previous_rev_id;
-        }
-        elseif ($pre_delete_paragraph_default !== $proposed_rev_id) {
-          $target_rev = $pre_delete_paragraph_default;
-        }
-        if ($target_rev) {
-          db_update('paragraphs_item')
-            ->fields(['revision_id' => $target_rev, 'archived' => 0])
-            ->condition('item_id', $paragraph_item_id)
-            ->execute();
-        }
-
-        // Force-delete the orphan revision if it survived (the cascade refuses
-        // to delete a revision that was default at the time it ran).
-        if ($proposed_rev_id) {
-          $still_exists = (int) db_query(
-            'SELECT COUNT(*) FROM {paragraphs_item_revision} WHERE revision_id = :rid',
-            [':rid' => $proposed_rev_id]
-          )->fetchField();
-          if ($still_exists) {
-            try {
-              // Load the proposed revision so we can clean its field revision
-              // data before deleting the row. field_attach_delete_revision
-              // requires a real entity with bundle, item_id, and revision_id.
-              $orphan = function_exists('paragraphs_item_revision_load')
-                ? paragraphs_item_revision_load($proposed_rev_id)
-                : NULL;
-              if ($orphan) {
-                field_attach_delete_revision('paragraphs_item', $orphan);
-              }
-              db_delete('paragraphs_item_revision')
-                ->condition('revision_id', $proposed_rev_id)
-                ->execute();
-            }
-            catch (\Exception $e) {
-              watchdog('ai_content_audit', 'Could not delete proposed paragraph revision @rid: @msg', [
-                '@rid' => $proposed_rev_id,
-                '@msg' => $e->getMessage(),
-              ], WATCHDOG_WARNING);
-            }
-          }
-        }
-        entity_get_controller('paragraphs_item')->resetCache([$paragraph_item_id]);
-      }
-
-      if (!empty($vids['original_task_type'])) {
-        db_update('ai_content_audit_candidate')
-          ->fields([
-            'task_type' => $vids['original_task_type'],
-            'status' => !empty($vids['original_status']) ? $vids['original_status'] : 'pending',
-            'before_state' => NULL,
-            'proposed_action_detail' => '',
-            'updated' => REQUEST_TIME,
-          ])
-          ->condition('acid', (int) $acid)
-          ->execute();
-      }
-      else {
-        // No prior task_type to restore to — this candidate was created
-        // directly as edit_proposed. Clear the draft pointers but leave the
-        // row in place so the bulk update below marks it rejected.
-        db_update('ai_content_audit_candidate')
-          ->fields([
-            'before_state' => NULL,
-            'proposed_action_detail' => '',
-            'updated' => REQUEST_TIME,
-          ])
-          ->condition('acid', (int) $acid)
-          ->execute();
-      }
+  if ($status !== 'rejected') {
+    if ($status === 'approved' && $uid) {
+      $fields['approved_by'] = $uid;
+      $fields['approved_at'] = REQUEST_TIME;
     }
-
-    // Only exclude rows we fully restored to a previous task_type. Rows that
-    // had no original_task_type stay in the list so they get status=rejected.
-    $restored_acids = [];
-    foreach ($restore_rows as $acid => $row) {
-      $vids = !empty($row['before_state']) ? json_decode($row['before_state'], TRUE) : [];
-      if (!empty($vids['original_task_type'])) {
-        $restored_acids[] = (int) $acid;
-      }
+    $query = db_update('ai_content_audit_candidate')->fields($fields)
+      ->condition('acid', $acids, 'IN')->condition('status', 'pending');
+    if ($status !== 'approved') {
+      $query->condition('task_type', 'edit_proposed', '<>');
     }
-    if (!empty($restored_acids)) {
-      $acids = array_values(array_diff(array_map('intval', $acids), $restored_acids));
+    return $query->execute();
+  }
+
+  $candidates = db_select('ai_content_audit_candidate', 'c')->fields('c', ['acid', 'nid'])
+    ->condition('acid', $acids, 'IN')->condition('status', ['pending', 'approved', 'edit_queued', 'failed'], 'IN')
+    ->execute()->fetchAll(PDO::FETCH_ASSOC);
+  $rejected = 0;
+  foreach ($candidates as $candidate) {
+    $acid = (int) $candidate['acid'];
+    $nid = (int) $candidate['nid'];
+    $transaction = db_transaction();
+    try {
+      $active_vid = (int) db_select('node', 'n')->fields('n', ['vid'])
+        ->condition('nid', $nid)->forUpdate()->execute()->fetchField();
+      $candidate = db_select('ai_content_audit_candidate', 'c')->fields('c')
+        ->condition('acid', $acid)->condition('status', ['pending', 'approved', 'edit_queued', 'failed'], 'IN')
+        ->forUpdate()->execute()->fetchAssoc();
+      if (!$candidate) {
+        continue;
+      }
+
+      $decision = $fields;
+      if ($candidate['task_type'] === 'edit_proposed') {
+        $state = !empty($candidate['before_state']) ? json_decode($candidate['before_state'], TRUE) : [];
+        $proposed_vid = (int) ($state['proposed_vid'] ?? 0);
+        if ($proposed_vid && $active_vid === $proposed_vid) {
+          // An editor already activated this draft through Draft Workflow.
+          db_update('ai_content_audit_candidate')->fields([
+            'status' => 'applied', 'applied_at' => REQUEST_TIME, 'updated' => REQUEST_TIME,
+            'error_message' => NULL,
+          ])->condition('acid', $acid)->execute();
+          continue;
+        }
+        if ($proposed_vid && ($draft = node_load($nid, $proposed_vid, TRUE))) {
+          ai_content_audit_discard_proposed_revision($draft, $active_vid);
+        }
+        $decision += [
+          'before_state' => NULL,
+          'proposed_action_detail' => '',
+          'error_message' => NULL,
+          'approved_by' => 0,
+          'approved_at' => 0,
+        ];
+        if (!empty($state['original_task_type'])) {
+          $decision['task_type'] = $state['original_task_type'];
+          $decision['status'] = $state['original_status'] ?? 'pending';
+        }
+      }
+      db_update('ai_content_audit_candidate')->fields($decision)->condition('acid', $acid)->execute();
+      $rejected++;
+    }
+    catch (Throwable $e) {
+      $transaction->rollback();
+      entity_get_controller('node')->resetCache([$nid]);
+      db_update('ai_content_audit_candidate')->fields([
+        'error_message' => t('Could not safely discard this draft. Check the site log.'),
+        'updated' => REQUEST_TIME,
+      ])->condition('acid', $acid)->execute();
+      watchdog_exception('ai_content_audit', $e);
+    }
+    finally {
+      unset($transaction);
+    }
+  }
+  return $rejected;
+}
+
+/**
+ * Delete an inactive draft, preserving pointers used by the live page.
+ *
+ * Older audit releases could draft Paragraphs content. The actual references
+ * on the draft identify its paragraph revisions; guessing from IDs can delete
+ * an unrelated revision or leave the active page pointing at archived items.
+ */
+function ai_content_audit_discard_proposed_revision(Node $draft, $active_vid) {
+  $original = $active_vid ? node_load($draft->nid, $active_vid, TRUE) : FALSE;
+  $live_items = $original ? ai_content_audit_revision_paragraphs('node', $original) : [];
+  $draft_items = ai_content_audit_revision_paragraphs('node', $draft);
+  $snapshots = [];
+  foreach ($draft_items as $item_id => $draft_revision) {
+    $live_revision = $live_items[$item_id] ?? 0;
+    $paragraph = paragraphs_item_revision_load($draft_revision);
+    if ($live_revision === $draft_revision || ($paragraph && ai_content_audit_revision_paragraphs('paragraphs_item', $paragraph))) {
+      throw new RuntimeException('The draft has shared or nested paragraph revisions.');
+    }
+    $snapshot = db_select('paragraphs_item', 'p')->fields('p', ['revision_id', 'archived'])
+      ->condition('item_id', $item_id)->forUpdate()->execute()->fetchAssoc();
+    if ($snapshot && (int) $snapshot['revision_id'] === $draft_revision && $live_revision) {
+      $snapshot['revision_id'] = $live_revision;
+      $snapshot['archived'] = 0;
+    }
+    if ($snapshot && (int) $snapshot['revision_id'] !== $draft_revision) {
+      $snapshots[$item_id] = $snapshot;
     }
   }
 
-  if (empty($acids)) {
-    return;
+  if (!node_revision_delete($draft->vid)) {
+    throw new RuntimeException('The proposed node revision is no longer inactive.');
   }
 
-  $fields = [
-    'status' => $status,
-    'updated' => REQUEST_TIME,
-  ];
-  if ($uid && $status === 'approved') {
-    $fields['approved_by'] = $uid;
-    $fields['approved_at'] = REQUEST_TIME;
+  foreach ($snapshots as $item_id => $snapshot) {
+    db_update('paragraphs_item')->fields($snapshot)->condition('item_id', $item_id)->execute();
+    entity_get_controller('paragraphs_item')->resetCache([$item_id]);
+
+    // Paragraphs protects an item revision that was default during deletion.
+    // After restoring the correct pointer, remove only the exact draft RID.
+    $draft_revision = $draft_items[$item_id];
+    if (paragraphs_item_revision_load($draft_revision)) {
+      entity_plus_revision_delete('paragraphs_item', $draft_revision);
+    }
   }
-  db_update('ai_content_audit_candidate')
-    ->fields($fields)
-    ->condition('acid', $acids, 'IN')
-    ->execute();
+}
+
+/**
+ * Return the paragraph item and revision references on an entity.
+ */
+function ai_content_audit_revision_paragraphs($entity_type, $entity) {
+  if (!module_exists('paragraphs')) {
+    return [];
+  }
+  [, , $bundle] = entity_extract_ids($entity_type, $entity);
+  $references = [];
+  foreach (field_info_instances($entity_type, $bundle) as $field_name => $instance) {
+    $field = field_info_field($field_name);
+    if (!$field || $field['type'] !== 'paragraphs' || empty($entity->{$field_name})) {
+      continue;
+    }
+    foreach ($entity->{$field_name} as $items) {
+      foreach ($items as $item) {
+        if (!empty($item['value']) && !empty($item['revision_id'])) {
+          $references[(int) $item['value']] = (int) $item['revision_id'];
+        }
+      }
+    }
+  }
+  return $references;
 }
 
 /**
@@ -700,6 +701,8 @@ function ai_content_audit_delete_clusters(array $cids) {
   if (empty($cids)) {
     return;
   }
+  db_update('ai_content_audit_candidate')->fields(['cluster_id' => 0])
+    ->condition('cluster_id', $cids, 'IN')->condition('task_type', 'edit_proposed')->execute();
   db_delete('ai_content_audit_candidate')->condition('cluster_id', $cids, 'IN')->execute();
   db_delete('ai_content_audit_cluster')->condition('cid', $cids, 'IN')->execute();
 }
@@ -707,9 +710,9 @@ function ai_content_audit_delete_clusters(array $cids) {
 /**
  * Apply approved candidates.
  */
-function ai_content_audit_apply_approved($limit = 5) {
+function ai_content_audit_apply_approved($limit = 5, array $acids = []) {
   module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.execute');
-  return ai_content_audit_execute_approved($limit);
+  return ai_content_audit_execute_approved($limit, $acids);
 }
 
 /**

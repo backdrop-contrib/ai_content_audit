@@ -1,0 +1,157 @@
+<?php
+
+/**
+ * Answers Google requests from a list of prepared responses.
+ */
+class AIContentAuditTrafficHttp implements BackdropHTTPSystemInterface {
+  public static $responses = [];
+  public static $requests = [];
+
+  public function request($url, array $options) {
+    self::$requests[] = ['url' => $url] + $options;
+    list($code, $data) = array_shift(self::$responses);
+    return (object) ['code' => $code, 'data' => json_encode($data)];
+  }
+}
+
+/**
+ * Tests the traffic sources.
+ */
+class AIContentAuditTrafficTestCase extends BackdropWebTestCase {
+
+  protected $publicKey;
+  protected $oldHttpSystem;
+
+  public function setUp() {
+    parent::setUp(['ai', 'ai_content_audit']);
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.traffic');
+    require_once BACKDROP_ROOT . '/core/includes/http_system.inc';
+    $this->oldHttpSystem = $GLOBALS['settings']['http_system'] ?? NULL;
+    $GLOBALS['settings']['http_system'] = 'AIContentAuditTrafficHttp';
+    backdrop_static_reset('__FUNCTION__');
+    AIContentAuditTrafficHttp::$responses = AIContentAuditTrafficHttp::$requests = [];
+
+    $pair = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+    openssl_pkey_export($pair, $private_key);
+    $this->publicKey = openssl_pkey_get_details($pair)['key'];
+    key_save_key([
+      'id' => 'audit_ga4',
+      'label' => 'Audit GA4',
+      'key_type' => 'authentication',
+      'key_type_settings' => [],
+      'key_provider' => 'config',
+      'key_provider_settings' => ['key_value' => json_encode([
+        'client_email' => 'audit@example.com',
+        'private_key' => $private_key,
+        'token_uri' => 'https://attacker.example.com/token',
+      ])],
+      'key_input' => 'textarea_field',
+      'key_input_settings' => [],
+    ], [], FALSE);
+  }
+
+  public function tearDown() {
+    if ($this->oldHttpSystem === NULL) {
+      unset($GLOBALS['settings']['http_system']);
+    }
+    else {
+      $GLOBALS['settings']['http_system'] = $this->oldHttpSystem;
+    }
+    backdrop_static_reset('__FUNCTION__');
+    parent::tearDown();
+  }
+
+  protected function report(array $views, $total) {
+    $rows = [];
+    foreach ($views as $path => $count) {
+      $rows[] = ['dimensionValues' => [['value' => $path]], 'metricValues' => [['value' => (string) $count]]];
+    }
+    return [200, ['rows' => $rows, 'rowCount' => $total]];
+  }
+
+  protected function stored() {
+    return array_map('intval', db_query('SELECT path, pageviews FROM {ai_content_audit_traffic} ORDER BY path')->fetchAllKeyed());
+  }
+
+  public function testImport() {
+    $config = config('ai_content_audit.settings');
+    ai_content_audit_save_traffic(['/old' => 5], 'csv');
+    ai_content_audit_cron_refresh_traffic();
+    $this->assertIdentical(AIContentAuditTrafficHttp::$requests, [], 'The CSV source sends no requests.');
+
+    $config->set('traffic_source', 'ga4')->set('ga4_property_id', '12345')
+      ->set('ga4_key', 'audit_ga4')->set('ga4_days', 90)->save();
+    // The second page of results starts at row 100000.
+    AIContentAuditTrafficHttp::$responses = [
+      [200, ['access_token' => 'token-1']],
+      $this->report(['/' => 9, '/about' => 3, '(other)' => 50], 100001),
+      $this->report(['/about/' => 4], 100001),
+    ];
+    ai_content_audit_cron_refresh_traffic();
+    $this->assertIdentical($this->stored(), ['/' => 9, '/about' => 7], 'Both result pages replace the CSV data, and a trailing slash is ignored.');
+
+    $requests = AIContentAuditTrafficHttp::$requests;
+    $this->assertIdentical(count($requests), 3);
+    $this->assertIdentical($requests[0]['url'], 'https://oauth2.googleapis.com/token', 'The token address in the key is not used.');
+    parse_str($requests[0]['data'], $token_request);
+    list($header, $claims, $signature) = explode('.', $token_request['assertion']);
+    $decode = function ($part) { return base64_decode(strtr($part, '-_', '+/')); };
+    $this->assertIdentical(openssl_verify($header . '.' . $claims, $decode($signature), $this->publicKey, OPENSSL_ALGO_SHA256), 1, 'The token request has a valid signature.');
+    $this->assertIdentical(json_decode($decode($claims), TRUE)['iss'], 'audit@example.com');
+    $this->assertIdentical($requests[1]['url'], 'https://analyticsdata.googleapis.com/v1beta/properties/12345:runReport');
+    $this->assertIdentical($requests[1]['headers']['Authorization'], 'Bearer token-1');
+    $body = json_decode($requests[2]['data'], TRUE);
+    $this->assertIdentical($body['offset'], 100000);
+    $this->assertIdentical($body['dateRanges'][0]['startDate'], '90daysAgo');
+
+    state_del('ai_content_audit_traffic_attempt');
+    ai_content_audit_cron_refresh_traffic();
+    $this->assertIdentical(count(AIContentAuditTrafficHttp::$requests), 3, 'Fresh data is not imported again.');
+
+    // Failures and empty reports keep the previous data.
+    $config->set('traffic_uploaded', REQUEST_TIME - 90000)->save();
+    AIContentAuditTrafficHttp::$responses = [[200, ['access_token' => 'token-2']], [403, ['error' => ['message' => 'No access to property.']]]];
+    ai_content_audit_cron_refresh_traffic();
+    $this->assertIdentical($this->stored(), ['/' => 9, '/about' => 7], 'A failed import keeps the data.');
+    $variables = db_query("SELECT variables FROM {watchdog} WHERE type = 'ai_content_audit' ORDER BY wid DESC")->fetchField();
+    $this->assertTrue(strpos($variables, 'No access to property.') !== FALSE, 'The log has the reason from Google.');
+    ai_content_audit_cron_refresh_traffic();
+    $this->assertIdentical(count(AIContentAuditTrafficHttp::$requests), 5, 'Cron waits before it tries again.');
+
+    AIContentAuditTrafficHttp::$responses = [[200, ['access_token' => 'token-3']], [200, ['rowCount' => 0]]];
+    try {
+      ai_content_audit_refresh_traffic();
+      $this->fail('An empty report is an error.');
+    }
+    catch (Exception $e) {
+      $this->assertIdentical($this->stored(), ['/' => 9, '/about' => 7], 'An empty report keeps the data.');
+    }
+  }
+
+  public function testSettingsForm() {
+    $this->backdropLogin($this->backdropCreateUser(['access content', 'administer ai content audit']));
+    $path = 'admin/config/ai/content-audit/settings';
+
+    $csv = file_directory_temp() . '/audit_traffic_' . $this->testId . '.csv';
+    file_put_contents($csv, "# Report\nPage path and screen class,Views\n/about,\"1,200\"\n/about/,5\n");
+    $this->backdropPost($path, ['files[ga4_csv]' => $csv], t('Save configuration'));
+    unlink($csv);
+    $this->assertIdentical($this->stored(), ['/about' => 1205], 'The CSV upload still works.');
+
+    $this->backdropPost($path, ['traffic_source' => 'ga4', 'ga4_property_id' => 'G-ABC'], t('Save configuration'));
+    $this->assertText('Enter the numeric GA4 property ID.');
+    $this->assertText('Select the service account key for Google Analytics.');
+
+    $this->backdropPost($path, ['traffic_source' => 'ga4', 'ga4_property_id' => ' 12345 ', 'ga4_key' => 'audit_ga4'], t('Save configuration'));
+    $this->assertText('The configuration options have been saved.');
+    $this->assertFieldByName('ga4_property_id', '12345');
+    $this->assertFieldByName('ga4_key', 'audit_ga4');
+
+    // An unusable key fails before any request, and the page reports it.
+    config_set('key.key.audit_ga4', 'key_provider_settings', ['key_value' => 'not json']);
+    $this->backdropPost($path, [], t('Save and import now'));
+    $this->assertText('The selected key is not a Google service account JSON key.');
+    $this->assertIdentical($this->stored(), ['/about' => 1205]);
+  }
+
+}

@@ -79,85 +79,82 @@ function ai_content_audit_start_run($profile = 'default') {
  * Returns array with keys: processed, total, finalized.
  */
 function ai_content_audit_process_batch($run_id, $batch_size = 50) {
-  // Acquire a per-run lock so concurrent workers (the self-chained async job
-  // and the admin submit / cron paths) cannot read the same pending_nids slice
-  // simultaneously. The lock is released as soon as the claim is written to the
-  // DB so the slow Search API calls happen outside the critical section.
+  // Hold the same lock through edge collection and progress updates. Leave
+  // the batch pending until processing succeeds so it can be retried.
   $lock_name = 'ai_content_audit_batch_' . $run_id;
-  if (!lock_acquire($lock_name)) {
-    return ['processed' => 0, 'total' => 0, 'finalized' => FALSE];
+  $lock_timeout = 300.0;
+  $no_progress = ['processed' => 0, 'total' => 0, 'finalized' => FALSE];
+  if (!lock_acquire($lock_name, $lock_timeout)) {
+    return $no_progress;
   }
 
-  $run = db_query(
-    'SELECT * FROM {ai_content_audit_run} WHERE run_id = :rid',
-    [':rid' => $run_id]
-  )->fetchAssoc();
+  try {
+    $run = db_query(
+      'SELECT * FROM {ai_content_audit_run} WHERE run_id = :rid',
+      [':rid' => $run_id]
+    )->fetchAssoc();
+    if (!$run || $run['status'] !== 'collecting') {
+      return $no_progress;
+    }
 
-  if (!$run || $run['status'] !== 'collecting') {
-    lock_release($lock_name);
-    return ['processed' => 0, 'total' => 0, 'finalized' => FALSE];
-  }
+    $pending = $run['pending_nids'] ? unserialize($run['pending_nids'], ['allowed_classes' => FALSE]) : [];
+    $pending = is_array($pending) ? $pending : [];
+    $batch = array_splice($pending, 0, max(1, (int) $batch_size));
 
-  $pending = $run['pending_nids'] ? unserialize($run['pending_nids'], ['allowed_classes' => FALSE]) : [];
-  $pending = is_array($pending) ? $pending : [];
+    if ($batch) {
+      // Vector edges are per-page evidence. Exact duplicate groups are built
+      // from normalized content fingerprints during finalization.
+      $config = config('ai_content_audit.settings');
+      $similarity_threshold = (float) ($config->get('similarity_threshold') ?: 0.75);
+      $index_id = $config->get('search_api_index') ?: '';
+      $bundle_filter_mode = $config->get('bundle_filter_mode') ?: 'exclude';
+      $filtered_bundles = array_keys(array_filter($config->get('excluded_bundles') ?: []));
+      $all_nodes = ai_content_audit_inventory_nodes($filtered_bundles, $bundle_filter_mode);
 
-  if (empty($pending)) {
-    lock_release($lock_name);
-    ai_content_audit_finalize_run($run_id);
+      foreach ($batch as $nid) {
+        if (!lock_acquire($lock_name, $lock_timeout)) {
+          return $no_progress;
+        }
+        if (isset($all_nodes[$nid])) {
+          _ai_content_audit_search_edges($run_id, $nid, $all_nodes[$nid], $all_nodes, $similarity_threshold, $index_id);
+        }
+      }
+    }
+
+    if (!lock_acquire($lock_name, $lock_timeout)) {
+      return $no_progress;
+    }
+    $processed = (int) $run['processed_nodes'] + count($batch);
+    db_update('ai_content_audit_run')->fields([
+      'pending_nids' => $pending ? serialize($pending) : NULL,
+      'processed_nodes' => $processed,
+    ])->condition('run_id', $run_id)->execute();
+
+    if (!$pending) {
+      ai_content_audit_finalize_run($run_id);
+    }
+
     return [
-      'processed' => (int) $run['processed_nodes'],
+      'processed' => $processed,
       'total'     => (int) $run['total_nodes'],
-      'finalized' => TRUE,
+      'finalized' => !$pending,
     ];
   }
-
-  // Splice and persist the claimed batch while still holding the lock so no
-  // other worker can claim the same NIDs.
-  $batch = array_splice($pending, 0, (int) $batch_size);
-  $finalized = empty($pending);
-
-  db_update('ai_content_audit_run')->fields([
-    'pending_nids' => $finalized ? NULL : serialize($pending),
-  ])->condition('run_id', $run_id)->execute();
-
-  lock_release($lock_name);
-
-  // Collect pairwise similarity evidence for per-page ROT scoring. These edges
-  // are deliberately not converted into transitive clusters: related pages
-  // can share a topic without being duplicates. Exact-content groups are built
-  // during finalization from normalized fingerprints.
-  $config = config('ai_content_audit.settings');
-  $similarity_threshold = (float) ($config->get('similarity_threshold') ?: 0.75);
-  $index_id = $config->get('search_api_index') ?: '';
-  $bundle_filter_mode = $config->get('bundle_filter_mode') ?: 'exclude';
-  $filtered_bundles = array_keys(array_filter($config->get('excluded_bundles') ?: []));
-  $all_nodes = ai_content_audit_inventory_nodes($filtered_bundles, $bundle_filter_mode);
-
-  foreach ($batch as $nid) {
-    if (isset($all_nodes[$nid])) {
-      _ai_content_audit_search_edges($run_id, $nid, $all_nodes[$nid], $all_nodes, $similarity_threshold, $index_id);
-    }
+  catch (\Throwable $exception) {
+    // A partial finalization must never be treated as a finished report.
+    db_update('ai_content_audit_run')->fields([
+      'status' => 'failed',
+      'finished' => REQUEST_TIME,
+    ])->condition('run_id', $run_id)->condition('status', 'finalizing')->execute();
+    throw $exception;
   }
-
-  $processed = (int) $run['processed_nodes'] + count($batch);
-
-  db_update('ai_content_audit_run')->fields([
-    'processed_nodes' => $processed,
-  ])->condition('run_id', $run_id)->execute();
-
-  if ($finalized) {
-    ai_content_audit_finalize_run($run_id);
+  finally {
+    lock_release($lock_name);
   }
-
-  return [
-    'processed' => $processed,
-    'total'     => (int) $run['total_nodes'],
-    'finalized' => $finalized,
-  ];
 }
 
 /**
- * Finalize a run: build clusters from edges, score, rank, trigger lifecycle.
+ * Finalize a run: group exact duplicates, score, rank, request content checks.
  */
 function ai_content_audit_finalize_run($run_id) {
   // Atomically transition status so only the first caller runs finalization;
@@ -203,11 +200,7 @@ function ai_content_audit_finalize_run($run_id) {
       $duplicate_nids[(int) $nid] = TRUE;
     }
   }
-  $similarity_by_nid = ai_content_audit_get_node_similarity_scores(
-    $run_id,
-    array_keys($all_nodes),
-    array_keys($duplicate_nids)
-  );
+  $similarity = ai_content_audit_get_node_similarity_scores($run_id, array_keys($all_nodes));
   // Optional decision-model confirmation of near-duplicate pairs; reads this
   // run's edges, so it must run before they are deleted below.
   $merge_into = [];
@@ -219,15 +212,16 @@ function ai_content_audit_finalize_run($run_id) {
     $merge_into = ai_content_audit_confirm_near_duplicates($run_id, $all_nodes, array_keys($duplicate_nids));
   }
   ai_content_audit_ensure_node_score_table();
-  ai_content_audit_store_node_scores($run_id, $all_nodes, array_keys($duplicate_nids), $similarity_by_nid, $merge_into);
+  ai_content_audit_store_node_scores($run_id, $all_nodes, $similarity, $merge_into);
 
   ai_content_audit_score_traffic($run_id);
   ai_content_audit_rank_clusters($run_id);
 
-  // Trigger lifecycle analysis for every clustered node. The async jobs run
-  // after this request, so apply_lifecycle_signals is deferred to a later
-  // cron tick when rows will be in review_status = 'analyzed'.
-  _ai_content_audit_trigger_lifecycle($run_id);
+  // Queue a content check for pages that are new or changed since their last
+  // one. Each result updates its page's score when the check is saved.
+  if ($config->get('content_checks_enabled') && function_exists('ai_content_lifecycle_request_analysis')) {
+    ai_content_lifecycle_request_analysis(array_keys($all_nodes));
+  }
 
   // Submit LLM summary jobs via ai_async (one per cluster).
   $needs_llm = module_exists('ai') && ($config->get('llm_summaries_enabled') || $config->get('auto_draft_edits_enabled'));
@@ -365,41 +359,34 @@ function _ai_content_audit_search_edges($run_id, $nid, array $node, array $all_n
 }
 
 /**
- * Return the strongest similarity evidence for each scanned node.
+ * Return the closest page and its similarity score for each scanned node.
  *
- * Exact duplicate members are assigned a score of 1.0. Semantic edges are
- * used only as per-page evidence; they never create a transitive duplicate
- * cluster or choose a canonical page.
+ * Semantic edges are used only as per-page evidence; they never create a
+ * transitive duplicate cluster or choose a canonical page.
+ *
+ * @return array
+ *   Arrays with 'score' and 'nid', keyed by node ID. 'nid' is 0 when no
+ *   similar page was found.
  */
-function ai_content_audit_get_node_similarity_scores($run_id, array $nids, array $duplicate_nids = []) {
-  $scores = array_fill_keys(array_map('intval', $nids), 0.0);
+function ai_content_audit_get_node_similarity_scores($run_id, array $nids) {
+  $closest = array_fill_keys(array_map('intval', $nids), ['score' => 0.0, 'nid' => 0]);
+  if (!$closest || !db_table_exists('ai_content_audit_edge')) {
+    return $closest;
+  }
 
-  if (db_table_exists('ai_content_audit_edge') && !empty($nids)) {
-    $edges = db_query(
-      'SELECT nid_a, nid_b, score FROM {ai_content_audit_edge} WHERE run_id = :rid',
-      [':rid' => $run_id]
-    )->fetchAll(PDO::FETCH_ASSOC);
-    foreach ($edges as $edge) {
-      $a = (int) $edge['nid_a'];
-      $b = (int) $edge['nid_b'];
-      $score = (float) $edge['score'];
-      if (isset($scores[$a])) {
-        $scores[$a] = max($scores[$a], $score);
-      }
-      if (isset($scores[$b])) {
-        $scores[$b] = max($scores[$b], $score);
+  $edges = db_query(
+    'SELECT nid_a, nid_b, score FROM {ai_content_audit_edge} WHERE run_id = :rid',
+    [':rid' => $run_id]
+  );
+  foreach ($edges as $edge) {
+    $pair = [(int) $edge->nid_a, (int) $edge->nid_b];
+    foreach ([$pair, array_reverse($pair)] as [$nid, $other]) {
+      if (isset($closest[$nid]) && (float) $edge->score > $closest[$nid]['score']) {
+        $closest[$nid] = ['score' => (float) $edge->score, 'nid' => $other];
       }
     }
   }
-
-  foreach ($duplicate_nids as $nid) {
-    $nid = (int) $nid;
-    if (isset($scores[$nid])) {
-      $scores[$nid] = 1.0;
-    }
-  }
-
-  return $scores;
+  return $closest;
 }
 
 /**
@@ -465,37 +452,6 @@ function _ai_content_audit_clusters_from_edges($run_id) {
   }
 
   return $clusters;
-}
-
-// ---------------------------------------------------------------------------
-// Lifecycle triggering
-// ---------------------------------------------------------------------------
-
-/**
- * Queue every node in any cluster through ai_content_lifecycle.
- */
-function _ai_content_audit_trigger_lifecycle($run_id) {
-  if (!module_exists('ai_content_lifecycle')) {
-    return;
-  }
-  if (!function_exists('_ai_content_lifecycle_maybe_queue')) {
-    module_load_include('module', 'ai_content_lifecycle');
-  }
-  if (!function_exists('_ai_content_lifecycle_maybe_queue')) {
-    return;
-  }
-
-  $nids = db_query(
-    'SELECT DISTINCT nid FROM {ai_content_audit_candidate} WHERE run_id = :rid',
-    [':rid' => $run_id]
-  )->fetchCol();
-
-  foreach ($nids as $nid) {
-    $node = node_load((int) $nid);
-    if ($node) {
-      _ai_content_lifecycle_maybe_queue($node);
-    }
-  }
 }
 
 // ---------------------------------------------------------------------------

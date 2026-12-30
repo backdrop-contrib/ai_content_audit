@@ -15,3 +15,15 @@ name = AI Content Audit propose-edit smoke
 description = Verify audit_propose_edit creates a draft revision and writes a before_state shape the reject path can consume, including a full propose-then-reject round trip on a paragraph-backed field.
 group = AI Content Audit
 file = tests/ai_content_audit_propose_edit.test
+
+[AIContentAuditScannerTestCase]
+name = AI Content Audit incremental scan
+description = Verifies scan contention, progress, and exact duplicate findings without a configured AI provider.
+group = AI Content Audit
+file = tests/ai_content_audit_scanner.test
+
+[AIContentAuditTrafficTestCase]
+name = AI Content Audit traffic import
+description = Verify the Google Analytics import, its failure handling, and the traffic settings.
+group = AI Content Audit
+file = tests/ai_content_audit_traffic.test

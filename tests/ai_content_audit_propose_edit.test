@@ -10,9 +10,8 @@
  * this coverage, propose could silently store the wrong pointers and the
  * reject tests would still pass against synthetic data.
  *
- * Also covers the propose-then-reject round trip, which is what an end user
- * actually does: AI agent proposes an edit, admin rejects it, live site is
- * supposed to be in the same state it started in.
+ * Covers manual revision edits, human approval, and refusal paths for stale
+ * or unsafe proposals.
  */
 
 class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
@@ -23,7 +22,7 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
   public static function getInfo() {
     return [
       'name' => 'AI Content Audit propose-edit smoke',
-      'description' => 'Verifies audit_propose_edit creates a draft revision and writes a before_state shape the reject path can consume — including a full propose-then-reject round trip on a paragraph-backed field.',
+      'description' => 'Verifies inactive drafts, manual editing and approval, stale source protection, and refusal of unsafe Paragraphs revisions.',
       'group' => 'AI Content Audit',
     ];
   }
@@ -32,11 +31,16 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
    * {@inheritdoc}
    */
   public function setUp() {
-    parent::setUp(['ai', 'ai_content_audit', 'paragraphs']);
+    parent::setUp(['ai', 'ai_tools', 'ai_content_audit', 'draft_workflow', 'paragraphs']);
+    $GLOBALS['user'] = user_load(1);
     module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.tools');
 
     $this->backdropCreateContentType(['type' => 'post', 'name' => 'Post']);
     $this->backdropCreateContentType(['type' => 'paragraph_host', 'name' => 'Paragraph Host']);
+    // Draft Workflow is off for a content type until it is enabled.
+    foreach (['post', 'paragraph_host'] as $type) {
+      config_set('node.type.' . $type, 'settings.draft_workflow_enabled', TRUE);
+    }
     $this->createParagraphBundle();
     $this->createParagraphField();
 
@@ -106,7 +110,7 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
   }
 
   /**
-   * Build a paragraph_host node with one ptest paragraph.
+   * Build a paragraph_host node with two ptest paragraphs.
    */
   protected function createHostNodeWithParagraph($text = 'Original paragraph text.') {
     $paragraph = entity_create('paragraphs_item', [
@@ -122,6 +126,12 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
       'status' => 1,
     ]);
     $node->field_paragraphs[LANGUAGE_NONE][0] = ['entity' => $paragraph];
+    $sibling = entity_create('paragraphs_item', [
+      'bundle' => 'ptest',
+      'field_name' => 'field_paragraphs',
+    ]);
+    $sibling->field_ptest_text[LANGUAGE_NONE][0] = ['value' => 'Sibling paragraph text.', 'format' => 'plain_text'];
+    $node->field_paragraphs[LANGUAGE_NONE][1] = ['entity' => $sibling];
     node_save($node);
 
     $previous_paragraph_revision_id = (int) db_query('SELECT revision_id FROM {paragraphs_item} WHERE item_id = :id', [':id' => $paragraph->item_id])->fetchField();
@@ -130,6 +140,7 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
       'nid' => (int) $node->nid,
       'original_vid' => (int) $node->vid,
       'paragraph_item_id' => (int) $paragraph->item_id,
+      'sibling_id' => (int) $sibling->item_id,
       'previous_paragraph_revision_id' => $previous_paragraph_revision_id,
     ];
   }
@@ -194,6 +205,9 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
     $revs = db_query('SELECT vid FROM {node_revision} WHERE nid = :n ORDER BY vid', [':n' => $fx['nid']])->fetchCol();
     $this->assertEqual(2, count($revs), 'Node now has two revisions (original + draft).');
     $this->assertTrue(in_array((int) $result['proposed_vid'], array_map('intval', $revs)), 'Draft revision id is present in {node_revision}.');
+    $live = node_load($fx['nid'], NULL, TRUE);
+    $this->assertEqual($fx['vid'], (int) $live->vid, 'The live revision remains active.');
+    $this->assertEqual('Original title', $live->title, 'The published title is unchanged.');
 
     // Candidate row was rewritten: task_type -> edit_proposed, before_state set.
     $row = db_query('SELECT task_type, status, before_state, proposed_action_detail FROM {ai_content_audit_candidate} WHERE acid = :a', [':a' => $acid])->fetchAssoc();
@@ -213,123 +227,295 @@ class AIContentAuditProposeEditTestCase extends BackdropWebTestCase {
   }
 
   /**
-   * Paragraph-field edit: must create a new paragraph revision AND a new node
-   * revision, and stash all the paragraph pointers in before_state.
+   * A forward revision keeps the live paragraph and its sibling intact.
    */
-  public function testProposeParagraphEditCreatesDraftAndBeforeState() {
-    $fx = $this->createHostNodeWithParagraph('Original paragraph text.');
+  public function testProposeParagraphEditAndReject() {
+    $this->assertParagraphProposal(FALSE);
+  }
+
+  public function testProposeParagraphEditAndApply() {
+    $this->assertParagraphProposal(TRUE);
+  }
+
+  protected function assertParagraphProposal($approve) {
+    // The audit remains usable with an unpatched Paragraphs installation,
+    // where automated paragraph proposals must fail without creating a draft.
+    $fx = $this->createHostNodeWithParagraph();
     $acid = $this->createCanonicalCandidate($fx['nid']);
-
-    // Build a target_context the way audit_get_node_content would have.
-    $target_context = [
-      'target_type' => 'paragraph_field',
-      'host_field' => 'field_paragraphs',
-      'host_langcode' => LANGUAGE_NONE,
-      'delta' => 0,
-      'item_id' => $fx['paragraph_item_id'],
-      'revision_id' => $fx['previous_paragraph_revision_id'],
-      'paragraph_bundle' => 'ptest',
-      'field_name' => 'field_ptest_text',
-      'value' => 'Original paragraph text.',
-    ];
-
+    $ids = [$fx['paragraph_item_id'], $fx['sibling_id']];
+    $query = 'SELECT item_id, revision_id, archived FROM {paragraphs_item} WHERE item_id IN (:ids) ORDER BY item_id';
+    $before = db_query($query, [':ids' => $ids])->fetchAllAssoc('item_id');
     $result = ai_content_audit_execute_propose_edit([
       'acid' => $acid,
       'nid' => $fx['nid'],
-      'target_context' => $target_context,
-      'proposed_body' => 'AI-proposed paragraph text with new information.',
+      'expected_vid' => $fx['original_vid'],
+      'proposed_body' => 'Proposed paragraph text.',
       'reason' => 'Paragraph smoke test',
     ]);
+    if (!function_exists('paragraphs_host_is_active_revision')) {
+      $this->assertTrue(strpos($result['error'], 'Paragraphs') !== FALSE);
+      $this->assertEqual($before, db_query($query, [':ids' => $ids])->fetchAllAssoc('item_id'));
+      return;
+    }
+    $this->assertTrue(empty($result['error']), $result['error'] ?? 'Paragraph draft saved.');
+    if (!empty($result['error'])) {
+      return;
+    }
+    $this->assertEqual($before, db_query($query, [':ids' => $ids])->fetchAllAssoc('item_id'), 'Proposal preserves both live pointers.');
+    $draft = node_load($fx['nid'], $result['proposed_vid'], TRUE);
+    $refs = ai_content_audit_revision_paragraphs('node', $draft);
+    $this->assertNotEqual($refs[$ids[0]], $before[$ids[0]]->revision_id);
+    $this->assertNotEqual($refs[$ids[1]], $before[$ids[1]]->revision_id);
+    $this->assertEqual('Original paragraph text.', $this->loadParagraphText($before[$ids[0]]->revision_id));
+    $this->assertEqual('Proposed paragraph text.', $this->loadParagraphText($refs[$ids[0]]));
+    $this->assertEqual('Sibling paragraph text.', $this->loadParagraphText($refs[$ids[1]]));
 
-    $this->assertTrue(empty($result['error']), 'propose_edit returned without error: ' . (isset($result['error']) ? $result['error'] : ''));
-    $proposed_vid = (int) $result['proposed_vid'];
-    $this->assertTrue($proposed_vid > $fx['original_vid'], 'New node draft revision was created.');
+    // Saving the draft in place should neither switch the active node nor
+    // promote the paragraph revisions until the reviewer applies it.
+    $draft->title = 'Reviewed draft';
+    $reviewed_paragraph = clone paragraphs_item_revision_load($refs[$ids[0]]);
+    $reviewed_paragraph->field_ptest_text[LANGUAGE_NONE][0]['value'] = 'Reviewed paragraph text.';
+    $draft->field_paragraphs[LANGUAGE_NONE][0]['entity'] = $reviewed_paragraph;
+    $draft->revision = FALSE;
+    $draft->save();
+    $this->assertEqual($fx['original_vid'], node_load($fx['nid'], NULL, TRUE)->vid);
+    $this->assertEqual($before, db_query($query, [':ids' => $ids])->fetchAllAssoc('item_id'));
+    $this->assertEqual('Original paragraph text.', $this->loadParagraphText($before[$ids[0]]->revision_id));
+    $this->assertEqual('Reviewed paragraph text.', $this->loadParagraphText($refs[$ids[0]]));
 
-    // A new paragraph revision exists.
-    $all_paragraph_revs = db_query('SELECT revision_id FROM {paragraphs_item_revision} WHERE item_id = :id ORDER BY revision_id', [':id' => $fx['paragraph_item_id']])->fetchCol();
-    $this->assertEqual(2, count($all_paragraph_revs), 'Paragraph now has two revisions (original + proposed).');
-    $proposed_paragraph_rev = (int) end($all_paragraph_revs);
-    $this->assertTrue($proposed_paragraph_rev > $fx['previous_paragraph_revision_id'], 'Proposed paragraph rev id is greater than previous.');
+    if (!$approve) {
+      $this->assertEqual(1, ai_content_audit_update_candidate_status([$acid], 'rejected'));
+      $this->assertFalse((bool) node_load($fx['nid'], $result['proposed_vid'], TRUE));
+      $this->assertFalse((bool) paragraphs_item_revision_load($refs[$ids[0]]));
+      $this->assertFalse((bool) paragraphs_item_revision_load($refs[$ids[1]]));
+      $this->assertEqual($before, db_query($query, [':ids' => $ids])->fetchAllAssoc('item_id'), 'Rejection preserves both live pointers.');
+      return;
+    }
 
-    // before_state should contain the paragraph pointers the reject code reads.
-    $row = db_query('SELECT task_type, before_state FROM {ai_content_audit_candidate} WHERE acid = :a', [':a' => $acid])->fetchAssoc();
-    $this->assertEqual('edit_proposed', $row['task_type'], 'task_type rewritten to edit_proposed.');
+    $this->assertEqual(1, ai_content_audit_update_candidate_status([$acid], 'approved', 1));
+    $this->assertEqual(1, ai_content_audit_apply_approved(1, [$acid]));
+    $live = node_load($fx['nid'], NULL, TRUE);
+    $this->assertEqual($result['proposed_vid'], $live->vid);
+    $this->assertEqual('Reviewed draft', $live->title);
+    $after = db_query($query, [':ids' => $ids])->fetchAllAssoc('item_id');
+    $this->assertEqual($refs[$ids[0]], $after[$ids[0]]->revision_id);
+    $this->assertEqual($refs[$ids[1]], $after[$ids[1]]->revision_id);
+    $this->assertEqual(0, $after[$ids[0]]->archived);
+    $this->assertEqual(0, $after[$ids[1]]->archived);
+    $this->assertEqual('Reviewed paragraph text.', $this->loadParagraphText($after[$ids[0]]->revision_id));
+    $this->assertEqual('Original paragraph text.', $this->loadParagraphText($before[$ids[0]]->revision_id), 'Prior revision remains readable.');
+  }
 
-    $before = json_decode($row['before_state'], TRUE);
-    $this->assertEqual($fx['paragraph_item_id'], (int) $before['paragraph_item_id'], 'before_state.paragraph_item_id matches fixture.');
-    $this->assertEqual($fx['previous_paragraph_revision_id'], (int) $before['paragraph_previous_revision_id'], 'before_state.paragraph_previous_revision_id matches fixture.');
-    $this->assertEqual($proposed_paragraph_rev, (int) $before['paragraph_proposed_revision_id'], 'before_state.paragraph_proposed_revision_id = newly created paragraph rev.');
-    $this->assertEqual('paragraph_field', $before['target_context']['target_type'], 'target_context.target_type preserved.');
-    $this->assertEqual('field_ptest_text', $before['target_field'], 'target_field is the paragraph text field.');
-    $this->assertEqual('canonical', $before['original_task_type'], 'original_task_type captured.');
+  protected function loadParagraphText($revision_id) {
+    $paragraph = paragraphs_item_revision_load($revision_id);
+    $items = field_get_items('paragraphs_item', $paragraph, 'field_ptest_text');
+    return $items[0]['value'];
   }
 
   /**
-   * The killer test: propose then reject. End state on a paragraph edit must
-   * exactly equal the pre-propose state — same node default vid, same
-   * paragraph default revision, no orphan paragraph revisions, candidate row
-   * back to its original task_type.
+   * A reviewer edits the proposed revision and applies it from the queue.
    */
-  public function testProposeThenRejectRoundTrip() {
-    $fx = $this->createHostNodeWithParagraph('Original paragraph text.');
+  public function testEditDraftAndApply() {
+    $fx = $this->createPostNode();
     $acid = $this->createCanonicalCandidate($fx['nid']);
-
-    $target_context = [
-      'target_type' => 'paragraph_field',
-      'host_field' => 'field_paragraphs',
-      'host_langcode' => LANGUAGE_NONE,
-      'delta' => 0,
-      'item_id' => $fx['paragraph_item_id'],
-      'revision_id' => $fx['previous_paragraph_revision_id'],
-      'paragraph_bundle' => 'ptest',
-      'field_name' => 'field_ptest_text',
-      'value' => 'Original paragraph text.',
-    ];
-
     $result = ai_content_audit_execute_propose_edit([
-      'acid' => $acid,
-      'nid' => $fx['nid'],
-      'target_context' => $target_context,
-      'proposed_body' => 'AI-proposed paragraph text with new information.',
-      'reason' => 'Round trip',
+      'acid' => $acid, 'nid' => $fx['nid'], 'expected_vid' => $fx['vid'],
+      'proposed_title' => 'AI suggested title', 'reason' => 'Refresh the title.',
     ]);
-    $this->assertTrue(empty($result['error']), 'Propose phase succeeded.');
-    $proposed_vid = (int) $result['proposed_vid'];
+    $this->assertTrue(empty($result['error']), 'Proposal was queued.');
+    if (!empty($result['error'])) {
+      return;
+    }
+    $reviewer = $this->backdropCreateUser([
+      'access content', 'administer ai content audit', 'edit any post content',
+      'create draft revisions', 'activate draft revisions', 'publish draft workflow content',
+    ]);
+    $this->backdropLogin($reviewer);
+    $this->backdropPost('node/' . $fx['nid'] . '/revisions/' . $result['proposed_vid'] . '/edit_revision', [
+      'title' => 'Human reviewed title',
+    ], t('Save'));
+    $this->assertEqual('Original title', node_load($fx['nid'], NULL, TRUE)->title, 'Saving manual draft changes leaves the live title unchanged.');
+    $queue = 'admin/config/ai/content-audit/queue';
+    $selection = ['queue[' . $acid . ']' => TRUE];
+    $this->backdropPost($queue, $selection, t('Approve selected'));
+    $this->assertEqual('approved', db_query('SELECT status FROM {ai_content_audit_candidate} WHERE acid = :acid', [':acid' => $acid])->fetchField());
+    $this->backdropPost($queue, $selection, t('Apply approved'));
+    $this->assertEqual('applied', db_query('SELECT status FROM {ai_content_audit_candidate} WHERE acid = :acid', [':acid' => $acid])->fetchField());
+    $live = node_load($fx['nid'], NULL, TRUE);
+    $this->assertEqual('Human reviewed title', $live->title, 'The manually edited text is published.');
+    $this->assertEqual($result['proposed_vid'], (int) $live->vid, 'The same reviewed revision becomes active.');
+  }
 
-    // Detach the proposed node vid so node_revision_delete() will accept it,
-    // mirroring what draft_workflow would normally do for us in production.
-    db_update('node')->fields(['vid' => $fx['original_vid']])->condition('nid', $fx['nid'])->execute();
-    entity_get_controller('node')->resetCache([$fx['nid']]);
+  /**
+   * An active revision changed after the proposal must not be overwritten.
+   */
+  public function testApplyDoesNotReplaceNewerLiveRevision() {
+    $this->assertNewerLiveRevisionIsPreserved(TRUE);
+    $this->assertNewerLiveRevisionIsPreserved(FALSE);
+  }
 
-    // Now reject.
-    ai_content_audit_update_candidate_status([$acid], 'rejected', 1);
+  protected function assertNewerLiveRevisionIsPreserved($create_revision) {
+    $fx = $this->createPostNode();
+    $acid = $this->createCanonicalCandidate($fx['nid']);
+    $result = ai_content_audit_execute_propose_edit([
+      'acid' => $acid, 'nid' => $fx['nid'], 'expected_vid' => $fx['vid'],
+      'proposed_title' => 'AI suggested title', 'reason' => 'Refresh the title.',
+    ]);
+    $this->assertTrue(empty($result['error']), 'Proposal was queued.');
+    if (!empty($result['error'])) {
+      return;
+    }
+    $live = node_load($fx['nid'], NULL, TRUE);
+    $live->title = 'Separate editorial update';
+    $live->revision = $create_revision;
+    $live->save();
+    ai_content_audit_update_candidate_status([$acid], 'approved', 1);
+    $this->assertEqual(0, ai_content_audit_apply_approved(1, [$acid]), 'The outdated draft is not applied.');
+    $this->assertEqual('Separate editorial update', node_load($fx['nid'], NULL, TRUE)->title, 'The newer live revision remains unchanged.');
+    $this->assertEqual('failed', db_query('SELECT status FROM {ai_content_audit_candidate} WHERE acid = :a', [':a' => $acid])->fetchField(), 'The report records the revision conflict.');
+  }
 
-    // End state should exactly equal pre-propose state.
-    $end_node_vid = (int) db_query('SELECT vid FROM {node} WHERE nid = :n', [':n' => $fx['nid']])->fetchField();
-    $this->assertEqual($fx['original_vid'], $end_node_vid, 'Node default vid is back to original.');
+  /**
+   * An ordinary ROT finding can reach the queue without a duplicate cluster.
+   */
+  public function testAgentProposesFromLatestFindingWithoutCluster() {
+    $fx = $this->createPostNode();
+    db_insert('ai_content_audit_run')->fields([
+      'run_id' => 'standalone-finding', 'status' => 'complete', 'started' => REQUEST_TIME,
+    ])->execute();
+    db_insert('ai_content_audit_node_score')->fields([
+      'run_id' => 'standalone-finding', 'nid' => $fx['nid'], 'title' => 'Original title',
+      'bundle' => 'post', 'rot_type' => 'outdated', 'recommended_action' => 'refresh',
+    ])->execute();
 
-    $end_paragraph_rev = (int) db_query('SELECT revision_id FROM {paragraphs_item} WHERE item_id = :id', [':id' => $fx['paragraph_item_id']])->fetchField();
-    $this->assertEqual($fx['previous_paragraph_revision_id'], $end_paragraph_rev, 'Paragraph default rev is back to original.');
+    $reviewer = $GLOBALS['user'];
+    $GLOBALS['user'] = $this->backdropCreateUser([
+      'access content', 'propose ai content audit drafts', 'create draft revisions', 'edit any post content',
+    ]);
+    try {
+      $tools = ai_tools_get_tools();
+      $this->assertTrue(isset($tools['audit_list_findings'], $tools['audit_get_node_content'], $tools['audit_propose_edit']), 'A proposal-only account can discover the drafting tools.');
+      $this->assertFalse(user_access('administer ai content audit'), 'The agent does not have permission to review or publish queue items.');
+      $findings = json_decode(ai_tools_dispatch('audit_list_findings', ['recommended_action' => 'refresh']), TRUE);
+      $this->assertEqual($fx['nid'], (int) $findings['findings'][0]['nid'], 'The non-duplicate ROT finding is available to the agent.');
+      $source = json_decode(ai_tools_dispatch('audit_get_node_content', ['nid' => $fx['nid']]), TRUE);
+      $result = json_decode(ai_tools_dispatch('audit_propose_edit', [
+        'nid' => $fx['nid'], 'expected_vid' => (int) $source['vid'],
+        'proposed_title' => 'Agent draft title', 'reason' => 'Refresh the title.',
+      ]), TRUE);
+      $this->assertTrue(!empty($result['acid']), 'The proposal is linked to an editorial queue item.');
+      $this->assertEqual($fx['vid'], (int) node_load($fx['nid'], NULL, TRUE)->vid, 'The service account did not activate the draft.');
+      $findings = json_decode(ai_tools_dispatch('audit_list_findings', []), TRUE);
+      $this->assertEqual([], $findings['findings'], 'The finding with a pending draft is excluded from subsequent runs.');
+    }
+    finally {
+      $GLOBALS['user'] = $reviewer;
+    }
+  }
 
-    $proposed_node_rev_count = (int) db_query('SELECT COUNT(*) FROM {node_revision} WHERE vid = :v', [':v' => $proposed_vid])->fetchField();
-    $this->assertEqual(0, $proposed_node_rev_count, 'Proposed node revision deleted.');
+  /**
+   * Targeted edits keep the rest of the field, including unfiltered markup.
+   */
+  public function testProposeTargetedEdits() {
+    $body = '<p style="color:red">The gala will be held in May.</p><iframe src="https://example.com/v"></iframe>';
+    $fx = $this->createPostNode('Original title', $body);
+    $args = [
+      'acid' => $this->createCanonicalCandidate($fx['nid']), 'nid' => $fx['nid'], 'expected_vid' => $fx['vid'],
+      'proposed_edits' => [['find' => 'is not on the page', 'replace' => 'x']], 'reason' => 'The gala is over.',
+    ];
+    $result = ai_content_audit_execute_propose_edit($args);
+    $this->assertTrue(strpos($result['error'] ?? '', 'not in the field source') !== FALSE, 'An edit without a match is refused.');
+    $args['proposed_edits'] = [['find' => 'will be held in May', 'replace' => 'was planned for May 2019']];
+    $result = ai_content_audit_execute_propose_edit($args);
+    $this->assertTrue(empty($result['error']), 'The targeted edit was saved: ' . ($result['error'] ?? ''));
+    $draft = node_load($fx['nid'], $result['proposed_vid'], TRUE);
+    $this->assertIdentical($draft->body[LANGUAGE_NONE][0]['value'], str_replace('will be held in May', 'was planned for May 2019', $body), 'Only the passage changed.');
+    $this->assertIdentical(node_load($fx['nid'], NULL, TRUE)->body[LANGUAGE_NONE][0]['value'], $body, 'The published text is unchanged.');
+  }
 
-    $orphan_paragraph_count = (int) db_query(
-      'SELECT COUNT(*) FROM {paragraphs_item_revision} WHERE item_id = :id AND revision_id > :prev',
-      [':id' => $fx['paragraph_item_id'], ':prev' => $fx['previous_paragraph_revision_id']]
-    )->fetchField();
-    $this->assertEqual(0, $orphan_paragraph_count, 'No orphan paragraph revisions remain.');
+  /**
+   * Targeted edits find the paragraph that holds the passage.
+   */
+  public function testProposeTargetedParagraphEdit() {
+    $fx = $this->createHostNodeWithParagraph('The gala will be held in May.');
+    $result = ai_content_audit_execute_propose_edit([
+      'acid' => $this->createCanonicalCandidate($fx['nid']), 'nid' => $fx['nid'],
+      'proposed_edits' => [['find' => 'will be held', 'replace' => 'was planned']], 'reason' => 'The gala is over.',
+    ]);
+    $this->assertTrue(empty($result['error']), 'The paragraph edit was saved: ' . ($result['error'] ?? ''));
+    $state = json_decode(db_query('SELECT before_state FROM {ai_content_audit_candidate} WHERE nid = :n', [':n' => $fx['nid']])->fetchField(), TRUE);
+    $this->assertEqual('The gala was planned in May.', $this->loadParagraphText($state['paragraph_proposed_revision_id']));
+    $this->assertEqual('The gala will be held in May.', $this->loadParagraphText($state['paragraph_previous_revision_id']));
+  }
 
-    // Candidate row back to canonical/pending.
-    $row = db_query('SELECT task_type, status, before_state FROM {ai_content_audit_candidate} WHERE acid = :a', [':a' => $acid])->fetchAssoc();
-    $this->assertEqual('canonical', $row['task_type'], 'task_type restored to canonical after reject.');
-    $this->assertEqual('pending', $row['status'], 'status restored to pending after reject (not rejected).');
-    $this->assertTrue($row['before_state'] === NULL || $row['before_state'] === '', 'before_state cleared after reject.');
+  /**
+   * One draft can change several paragraphs, and rejecting it restores them.
+   */
+  public function testProposeEditsInSeveralParagraphs() {
+    $fx = $this->createHostNodeWithParagraph('The gala will be held in May.');
+    $acid = $this->createCanonicalCandidate($fx['nid']);
+    $items = [$fx['paragraph_item_id'], $fx['sibling_id']];
+    $live = function () use ($items) {
+      return db_query('SELECT item_id, revision_id, archived FROM {paragraphs_item} WHERE item_id IN (:ids) ORDER BY item_id', [':ids' => $items])->fetchAll(PDO::FETCH_ASSOC);
+    };
+    $before = $live();
+    $result = ai_content_audit_execute_propose_edit([
+      'acid' => $acid, 'nid' => $fx['nid'],
+      'proposed_edits' => [
+        ['find' => 'will be held', 'replace' => 'was planned'],
+        ['find' => 'Sibling paragraph', 'replace' => 'Second paragraph'],
+      ],
+      'reason' => 'Two fixes.',
+    ]);
+    $this->assertTrue(empty($result['error']), 'The draft was saved: ' . ($result['error'] ?? ''));
+    $this->assertIdentical($live(), $before, 'The live paragraphs are unchanged.');
+    $text = array_column(ai_content_audit_edit_targets(node_load($fx['nid'], $result['proposed_vid'], TRUE)), 'value');
+    $this->assertIdentical($text, ['The gala was planned in May.', 'Second paragraph text.'], 'The draft holds both changes.');
 
-    // archived flag must NOT be set — that would tell paragraphs the item is
-    // gone, even though it still has the live revision.
-    $archived = (int) db_query('SELECT archived FROM {paragraphs_item} WHERE item_id = :id', [':id' => $fx['paragraph_item_id']])->fetchField();
-    $this->assertEqual(0, $archived, 'paragraphs_item.archived left at 0 after reject.');
+    $this->backdropLogin($this->backdropCreateUser(['access content', 'administer ai content audit']));
+    $this->backdropGet('admin/config/ai/content-audit/proposed-edit/' . $acid . '/diff');
+    $this->assertResponse(200);
+    $this->assertText('Second', 'The diff page shows a change in the second paragraph.');
+
+    ai_content_audit_update_candidate_status([$acid], 'rejected');
+    $this->assertIdentical($live(), $before, 'Rejecting the draft leaves the live paragraphs unchanged.');
+  }
+
+  /**
+   * A draft title does not change the address of the published page.
+   */
+  public function testDraftTitleKeepsAlias() {
+    config_set('path.settings', 'node_post_pattern', 'posts/[node:title]');
+    $fx = $this->createPostNode('First title');
+    $alias = function () use ($fx) {
+      return db_query('SELECT alias FROM {url_alias} WHERE source = :s', [':s' => 'node/' . $fx['nid']])->fetchCol();
+    };
+    $this->assertIdentical($alias(), ['posts/first-title'], 'The page has an automatic alias.');
+    $result = ai_content_audit_execute_propose_edit([
+      'acid' => $this->createCanonicalCandidate($fx['nid']), 'nid' => $fx['nid'],
+      'proposed_title' => 'Second title', 'reason' => 'Unique title.',
+    ]);
+    $this->assertTrue(empty($result['error']), 'The draft was saved: ' . ($result['error'] ?? ''));
+    $this->assertIdentical($alias(), ['posts/first-title'], 'The draft did not change the alias.');
+  }
+
+  /**
+   * Draft Workflow and the revision shown to the model are checked.
+   */
+  public function testProposalRequiresEligibleWorkflowAndCurrentSource() {
+    $fx = $this->createPostNode();
+    $acid = $this->createCanonicalCandidate($fx['nid']);
+    $args = [
+      'acid' => $acid, 'nid' => $fx['nid'], 'expected_vid' => $fx['vid'] + 1,
+      'proposed_title' => 'AI suggested title', 'reason' => 'Refresh the title.',
+    ];
+    $result = ai_content_audit_execute_propose_edit($args);
+    $this->assertTrue(strpos($result['error'], 'active revision changed') !== FALSE, 'A stale source VID is rejected.');
+    $args['expected_vid'] = $fx['vid'];
+    config_set('node.type.post', 'settings.draft_workflow_enabled', FALSE);
+    $result = ai_content_audit_execute_propose_edit($args);
+    $this->assertTrue(strpos($result['error'], 'Enable Draft Workflow for this content type') !== FALSE, 'A disabled bundle cannot draft.');
+    $this->assertEqual(1, (int) db_query('SELECT COUNT(*) FROM {node_revision} WHERE nid = :n', [':n' => $fx['nid']])->fetchField(), 'Neither refusal creates a revision.');
   }
 
   /**

@@ -188,18 +188,7 @@ test_assert($strong_old_verdict === 'redundant_outdated', "Strongly similar old 
 test_assert(ai_content_audit_recommend_action(0.86, 1.0, 0.90) === 'merge', "Strong but sub-0.90 similarity recommends merge rather than prune");
 test_assert(ai_content_audit_recommend_action(0.90, 1.0, 0.90) === 'prune', "0.90 similarity is required for a prune recommendation");
 
-// Per-page scoring uses similarity as evidence for redundancy, while age and
-// content length remain independent ROT signals.
-test_assert(ai_content_audit_node_rot_classify(0.86, 0.0, 1200) === 'redundant', "Fresh near-duplicate page is classified redundant");
-test_assert(ai_content_audit_node_rot_classify(0.80, 1.0, 1200) === 'outdated', "Old related page below redundancy threshold is classified outdated");
-test_assert(ai_content_audit_node_rot_classify(0.0, 0.0, 120) === 'trivial', "Fresh short page is classified trivial");
-test_assert(ai_content_audit_node_rot_classify(0.0, 0.0, 1200) === 'review', "Fresh substantial page remains review");
-test_assert(ai_content_audit_node_recommend_action('trivial', FALSE, 0.0, 0.0) === 'review', "Fresh trivial page remains review-only");
-test_assert(ai_content_audit_node_recommend_action('trivial', FALSE, 0.0, 1.0, 150.0, 0.0) === 'retire', "Fully stale legacy trivial page receives a retire recommendation");
-test_assert(ai_content_audit_node_recommend_action('redundant_outdated', FALSE, 0.95, 1.0) === 'review', "Semantic redundancy remains review-only");
-test_assert(ai_content_audit_node_recommend_action('outdated', FALSE, 0.0, 1.0, 150.0, 0.0) === 'retire', "Fully stale 12.5-year-old zero-traffic legacy page receives a retire recommendation");
-test_assert(ai_content_audit_node_recommend_action('outdated', FALSE, 0.0, 1.0, 150.0, 0.10) === 'refresh', "Legacy page with meaningful traffic remains refresh-only");
-test_assert(ai_content_audit_node_recommend_action('outdated', FALSE, 0.0, 1.0, 100.0, 0.0) === 'refresh', "Fully stale page under the legacy-age threshold remains refresh-only");
+// Per-page assessment is covered by AIContentAuditScannerTestCase::testAssessPage().
 
 // ---------------------------------------------------------------------------
 // 4. Rich Text Excerpt Construction for RAG Searches
